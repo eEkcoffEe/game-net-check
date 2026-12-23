@@ -200,9 +200,19 @@ class LiveDiagnostics:
                 del self.candidates[ident]
 
     def add_candidate(self, c):
-        if fake_ip(c["remote_ip"]) or ipaddress.ip_address(c["remote_ip"]).is_private:
-            c["candidate"] = False
-            return
+        has_domain = bool(c.get("domain")) and c.get("domain_source") in ("DNS", "TLS SNI")
+        if fake_ip(c["remote_ip"]):
+            if not has_domain:
+                c["candidate"] = False
+                return
+        else:
+            try:
+                if ipaddress.ip_address(c["remote_ip"]).is_private:
+                    c["candidate"] = False
+                    return
+            except ValueError:
+                c["candidate"] = False
+                return
         ident = c["remote_ip"] + "/32"
         if ident not in self.candidates:
             self.candidates[ident] = {
