@@ -261,9 +261,8 @@ function bindEvents() {
     $("#download").onclick = () => {
         const lines = uniqueLines((snapshot.candidates || [])
             .map((candidate) => candidateIp(candidate))
-            .filter((ip) => isPublicIpv4(ip))
-            .map((ip) => ip + "/32")
-            .concat((snapshot.candidates || [])
+.filter((ip) => isPublicIpv4(ip))
+              .concat((snapshot.candidates || [])
                 .map((candidate) => candidateDomains(candidate))
                 .reduce((all, values) => all.concat(values), [])));
         const blob = new Blob([lines.join("\n") + "\n"], { type: "text/plain;charset=utf-8" });
