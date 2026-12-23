@@ -7,6 +7,8 @@ UDP_MIN_SENT = 20
 UDP_MIN_SPAN = 5.0
 UDP_MIN_TAIL_PACKETS = 10
 UDP_MIN_TAIL_SECONDS = 3.0
+UDP_STRONG_TAIL_PACKETS = 50
+UDP_STRONG_TAIL_SECONDS = 10.0
 UDP_MAX_REPLY_RATIO = 0.10
 UDP_MIN_REPEAT_ATTEMPTS = 2
 
@@ -356,8 +358,8 @@ def correlate_udp_attempts(rows):
                 r.get('UdpSuspicious')
                 and r.get('UdpAsymmetric')
                 and r.get('UdpReplyStopped')
-                and r.get('UdpTailPackets', 0) >= 50
-                and r.get('UdpTailSeconds', 0) >= 10.0
+                and r.get('UdpTailPackets', 0) >= UDP_STRONG_TAIL_PACKETS
+                and r.get('UdpTailSeconds', 0) >= UDP_STRONG_TAIL_SECONDS
             ):
                 r['ProxyIssue'] = True
                 r['Candidate'] = True
