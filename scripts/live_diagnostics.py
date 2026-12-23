@@ -77,7 +77,7 @@ class LiveDiagnostics:
     def connection_key(self, process, pid, proto, local_ip, local_port, remote_ip, remote_port):
         return "|".join(map(str, (process, pid, proto, local_ip, local_port, remote_ip, remote_port)))
 
-    def packet(self, process, pid, proto, local_ip, local_port, remote_ip, remote_port, outgoing, size, flags=0, ts=None):
+    def packet(self, process, pid, proto, local_ip, local_port, remote_ip, remote_port, outgoing, size, flags=0, ts=None, tls_sni=None):
         if not self.running:
             return
         ts = ts or time.time()
