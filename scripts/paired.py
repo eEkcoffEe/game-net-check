@@ -1,6 +1,11 @@
 """Pair packet captures with Procmon events or NetLimiter address history."""
 import bisect,collections,csv,datetime,html,ipaddress,json,math,pathlib
-from csv_modes import detect,appname,field,endpoint,scope
+try:
+    from csv_modes import detect,appname,field,endpoint,scope
+except ImportError:
+    def _unused(*args, **kwargs):
+        return None
+    detect=appname=field=endpoint=scope=_unused
 
 
 UDP_MIN_SENT = 20
