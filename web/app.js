@@ -80,6 +80,9 @@ function fmt(value) {
 }
 
 function render() {
+    const tableWrap = $(".tablewrap");
+    const tableScroll = tableWrap ? { top: tableWrap.scrollTop, left: tableWrap.scrollLeft } : null;
+    syncControls();
     const stats = snapshot.stats || {};
     ["total", "tcp", "udp", "problems", "proxy"].forEach((key) => {
         $("#" + key).textContent = stats[key] || 0;
@@ -124,6 +127,19 @@ function render() {
     $("#status").textContent =
         `ETW: ${collectors.etw?.state || "—"} · Npcap: ${collectors.npcap?.state || "—"}${npcapInterface} · ` +
         `${String(Math.floor(duration / 60)).padStart(2, "0")}:${String(duration % 60).padStart(2, "0")}`;
+    if (tableWrap && tableScroll) {
+        tableWrap.scrollTop = tableScroll.top;
+        tableWrap.scrollLeft = tableScroll.left;
+    }
+}
+
+function syncControls() {
+    const running = snapshot.running === true;
+    $("#process").disabled = running;
+    $("#manual").disabled = running;
+    $("#ip").disabled = running;
+    $("#start").disabled = running;
+    $("#stop").disabled = !running;
 }
 
 function bindEvents() {
