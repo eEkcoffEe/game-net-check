@@ -17,6 +17,17 @@ UDP_MIN_REPEAT_ATTEMPTS = paired.UDP_MIN_REPEAT_ATTEMPTS
 UDP_STRONG_TAIL_PACKETS = paired.UDP_STRONG_TAIL_PACKETS
 UDP_STRONG_TAIL_SECONDS = paired.UDP_STRONG_TAIL_SECONDS
 
+TCP_CONNECT_WAIT = 5
+TCP_SYN_WAIT = 5
+TCP_ESTABLISH_WAIT = 5
+TCP_SYN_WAIT_SECONDS = 5
+TCP_MIN_SYN = 2
+TCP_MIN_SYN_WITHOUT_REPLY = 2
+TCP_MIN_UNANSWERED_SYN = 2
+TCP_TLS_WAIT = 10
+TCP_CLIENTHELLO_TIMEOUT = 10
+TCP_TLS_CLIENTHELLO_TIMEOUT = 10
+TCP_TLS_WAIT_SECONDS = 10
 
 def fake_ip(ip):
     try:
@@ -37,7 +48,10 @@ class LiveDiagnostics:
         self.running = False
 
     def log(self, kind, message, data=None):
-        item = {"time": time.time(), "kind": kind, "message": message, "data": data or {}}
+        data = data or {}
+        if self.events and self.events[-1]["kind"] == kind and self.events[-1]["message"] == message and self.events[-1]["data"] == data:
+            return self.events[-1]
+        item = {"time": time.time(), "kind": kind, "message": message, "data": data}
         self.events.append(item)
         if len(self.events) > 500:
             del self.events[:100]
@@ -55,6 +69,7 @@ class LiveDiagnostics:
     def clear(self):
         self.connections.clear()
         self.history.clear()
+        self.anomaly_history.clear()
         self.candidates.clear()
         self.events.clear()
 
@@ -112,11 +127,26 @@ class LiveDiagnostics:
             self.record_anomaly(c)
         if c["candidate"]:
             c["recommendation"] = "Сравнить подключение напрямую и через прокси"
+            self.record_anomaly(c)
             self.add_candidate(c)
         else:
             c["recommendation"] = ""
         self.recalculate_udp_repeated()
+        self.reconcile_candidates()
 
+    def reconcile_candidates(self):
+        for ident, candidate in list(self.candidates.items()):
+            keys = set(candidate["connections"])
+            if not any(c["key"] in keys and c.get("candidate") for c in self.connections.values()):
+                del self.candidates[ident]
+
+    def tick(self):
+        for key in list(self.connections):
+            self.recalculate(key)
+        return self.snapshot()
+
+    def recalculate_all(self):
+        return self.tick()
     def record_anomaly(self, c):
         kinds = []
         if c.get("udp_suspicious"): kinds.append("UdpSuspicious")
