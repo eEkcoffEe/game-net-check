@@ -184,3 +184,132 @@ check('Обоснованных кандидатов для проверки ч�
 
 print('ALL_OK' if ok else 'ALL_FAIL')
 sys.exit(0 if ok else 1)
+# End-to-end UDP regression tests
+def check_udp_report(ports, mode, expected_candidates):
+    records = []
+    proc_rows = []
+    remote_port = 15068
+
+    for lp in ports:
+        path = f'{L}:{lp} -> {R}:{remote_port}'
+
+        for i in range(21):
+            t = base + i * 0.3
+
+            records.append((
+                t, 1, eth(ipv4(L, R, 17,
+                udp(lp, remote_port, b'test')))
+            ))
+            proc_rows.append(pm_row(t, 'UDP Send', path))
+
+            if mode == 'normal':
+                records.append((
+                    t + 0.1, 1, eth(ipv4(R, L, 17,
+                    udp(remote_port, lp, b'reply')))
+                ))
+                proc_rows.append(
+                    pm_row(t + 0.1, 'UDP Receive', path)
+                )
+
+    records.sort(key=lambda x: x[0])
+
+    with tempfile.TemporaryDirectory() as d:
+        pcap = Path(d) / 'udp.pcap'
+        csvp = Path(d) / 'procmon.csv'
+        out = Path(d) / 'out'
+
+        write_pcap(pcap, records)
+        write_procmon(csvp, proc_rows)
+
+        outdir, rows = paired.run(
+            str(pcap), str(csvp), L, 'app.exe',
+            str(out), False, utc_offset=0
+        )
+
+        candidates = [
+            r for r in rows if r.get('Candidate')
+        ]
+
+        check(
+            len(candidates) == expected_candidates,
+            f'UDP {mode}: candidate count'
+        )
+
+        check(
+            len(rows) == len(ports),
+            f'UDP {mode}: flow count'
+        )
+
+        check(
+            all(r.get('UdpSuspicious') == (mode != 'normal')
+                for r in rows),
+            f'UDP {mode}: suspicious status'
+        )
+
+        for filename, expected in (
+            ('connections.csv', len(ports)),
+            ('candidates.csv', expected_candidates)
+        ):
+            with (outdir / filename).open(
+                encoding='utf-8-sig', newline=''
+            ) as f:
+                exported = list(csv.DictReader(f))
+
+            check(
+                len(exported) == expected,
+                f'UDP {mode}: {filename} row count'
+            )
+
+        session = json.loads(
+            (outdir / 'session.json').read_text(
+                encoding='utf-8'
+            )
+        )
+
+        check(
+            session.get('connections') == rows,
+            f'UDP {mode}: JSON connections'
+        )
+
+        rules = (
+            outdir / 'podkop-candidates.txt'
+        ).read_text(encoding='utf-8-sig').splitlines()
+
+        check(
+            rules.count(R + '/32') ==
+            (1 if expected_candidates else 0),
+            f'UDP {mode}: Podkop rules'
+        )
+
+        report = (outdir / 'report.html').read_text(
+            encoding='utf-8'
+        )
+
+        check(
+            'UDP диагностика' in report,
+            f'UDP {mode}: HTML diagnostics'
+        )
+
+        if mode != 'normal':
+            check(
+                'Исходящих пакетов без ответа' in report,
+                f'UDP {mode}: HTML no-reply label'
+            )
+
+        if expected_candidates:
+            check(
+                all(r.get('UdpRepeatedAttempts') == 2
+                    for r in candidates),
+                'UDP repeated attempts count'
+            )
+
+            check(
+                'Повторные подозрительные UDP-подключения (2)'
+                in report,
+                'UDP repeated attempts HTML reason'
+            )
+
+
+check_udp_report([40020, 40021], 'no-reply', 2)
+check_udp_report([40022], 'no-reply', 0)
+check_udp_report([40023], 'normal', 0)
