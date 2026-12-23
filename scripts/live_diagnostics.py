@@ -191,7 +191,9 @@ class LiveDiagnostics:
             if c["key"] in repeated_keys:
                 c["candidate"] = True
                 c["recommendation"] = "Сравнить подключение напрямую и через прокси"
-                c["finding"] = c["finding"] + ("; " if c["finding"] else "") + "Повторные подозрительные UDP-подключения"
+                suffix = "Повторные подозрительные UDP-подключения"
+                if suffix not in c["finding"]:
+                    c["finding"] = c["finding"] + ("; " if c["finding"] else "") + suffix
                 self.add_candidate(c)
 
         for ident, candidate in list(self.candidates.items()):
