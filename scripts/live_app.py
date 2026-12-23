@@ -41,6 +41,17 @@ def ownership_key(proto, local_ip, local_port, remote_ip, remote_port):
     return (int(proto), str(local_ip), int(local_port), str(remote_ip), int(remote_port))
 
 
+def find_interface_for_ip(conf, local_ip):
+    matches = [
+        iface for iface in conf.ifaces.values()
+        if getattr(iface, "ip", None) == local_ip
+        or local_ip in getattr(iface, "ips", {}).get(4, [])
+    ]
+    if len(matches) != 1:
+        raise RuntimeError(f"Не найден однозначный интерфейс для {local_ip}")
+    return matches[0]
+
+
 def local_ips():
     result = []
     for family, addresses in psutil.net_if_addrs().items():
@@ -319,9 +330,13 @@ def start_npcap():
         try:
             from scapy.all import IP, TCP, UDP, AsyncSniffer
             from scapy.all import conf
-            iface = conf.route.route(STATE["local_ip"])[0]
+            local_ip = STATE["local_ip"]
+            iface = find_interface_for_ip(conf, local_ip)
+            STATE["interface"] = iface.name
+            adapter_name = getattr(iface, "description", None) or iface.name
             COLLECTOR_STATUS["npcap"]["state"] = "работает"
-            COLLECTOR_STATUS["npcap"]["detail"] = "Npcap-захват получен"
+            COLLECTOR_STATUS["npcap"]["detail"] = f"Npcap-захват получен: {adapter_name}"
+            DIAG.log("collector", "Выбран интерфейс Npcap", {"interface": adapter_name, "ip": local_ip})
             def packet(packet):
                 if STOP.is_set():
                     return

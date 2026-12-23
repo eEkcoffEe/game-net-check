@@ -118,8 +118,11 @@ function render() {
 
     const collectors = snapshot.collectors || {};
     const duration = snapshot.duration || 0;
+    const npcapInterface = collectors.npcap?.detail?.startsWith("Npcap-захват получен:")
+        ? ` · ${collectors.npcap.detail}`
+        : "";
     $("#status").textContent =
-        `ETW: ${collectors.etw?.state || "—"} · Npcap: ${collectors.npcap?.state || "—"} · ` +
+        `ETW: ${collectors.etw?.state || "—"} · Npcap: ${collectors.npcap?.state || "—"}${npcapInterface} · ` +
         `${String(Math.floor(duration / 60)).padStart(2, "0")}:${String(duration % 60).padStart(2, "0")}`;
 }
 

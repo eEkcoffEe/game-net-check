@@ -67,9 +67,48 @@ def test_stop_and_restart():
     assert live_app.DIAG.running
 
 
+def test_interface_selection_by_ip():
+    class Interface:
+        def __init__(self, ip, name):
+            self.ip = ip
+            self.ips = {4: [ip]}
+            self.name = name
+
+    class Conf:
+        ifaces = {
+            "wifi": Interface("192.168.10.185", "wifi"),
+            "loopback": Interface("127.0.0.1", "loopback"),
+        }
+
+    iface = live_app.find_interface_for_ip(Conf(), "192.168.10.185")
+    assert iface.name == "wifi"
+
+
+def test_ambiguous_interface_selection():
+    class Interface:
+        def __init__(self, ip, name):
+            self.ip = ip
+            self.ips = {4: [ip]}
+            self.name = name
+
+    class Conf:
+        ifaces = {
+            "one": Interface("192.168.10.185", "one"),
+            "two": Interface("192.168.10.185", "two"),
+        }
+
+    try:
+        live_app.find_interface_for_ip(Conf(), "192.168.10.185")
+        assert False
+    except RuntimeError:
+        pass
+
+
 if __name__ == "__main__":
     test_two_processes_and_selected_process()
     test_etw_does_not_add_packets_and_npcap_counts_once()
     test_packet_direction_preserved()
     test_stop_and_restart()
+    test_interface_selection_by_ip()
+    test_ambiguous_interface_selection()
     print("LIVE_COLLECTION_TESTS_OK")
