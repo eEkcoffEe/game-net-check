@@ -122,7 +122,16 @@ class LiveDiagnostics:
             and m["UdpTailPackets"] >= UDP_STRONG_TAIL_PACKETS
             and m["UdpTailSeconds"] >= UDP_STRONG_TAIL_SECONDS
         )
-        c["candidate"] = bool(strong_udp or (m["ProxyIssue"] and proto == 6))
+        if proto == 6:
+            syn_packets = [p for p in packets if p[1] and bool(p[3] & 2) and not bool(p[3] & 16)]
+            synack_or_rst = any((not p[1]) and (bool(p[3] & 2) and bool(p[3] & 16) or bool(p[3] & 4)) for p in packets)
+            first_syn = min((p[0] for p in syn_packets), default=None)
+            last_ts = max((p[0] for p in packets), default=time.time())
+            elapsed = (last_ts - first_syn) if first_syn is not None else 0
+            tcp_candidate = (len(syn_packets) >= TCP_MIN_SYN and first_syn is not None and elapsed >= TCP_SYN_WAIT and not synack_or_rst)
+        else:
+            tcp_candidate = False
+        c["candidate"] = bool(strong_udp or tcp_candidate)
         if c["udp_suspicious"] or c["udp_asymmetric"] or c["udp_reply_stopped"] or strong_udp:
             self.record_anomaly(c)
         if c["candidate"]:
