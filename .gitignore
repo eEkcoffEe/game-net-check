@@ -27,3 +27,4 @@ session.json
 !/tests/test_udp_regression.py
 !/tests/test_live_diagnostics.py
 !/tests/test_live_collection.py
+!/tests/test_tcp_diagnostics.py
