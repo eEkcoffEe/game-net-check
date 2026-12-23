@@ -578,11 +578,10 @@ def render(out,rows,meta,num,date_info,netinfo,online,proxy_rows):
             if bool(r.get('UdpAsymmetric')):signs.append('асимметрия')
             if bool(r.get('UdpReplyStopped')):signs.append('ответы прекратились')
             if bool(r.get('UdpSuspicious')):signs.append('подозрительно')
+            no_reply=bool(r.get('UdpNoReply'))
             parts=[]
             if ratio is not None:
                 parts.append('Соотношение RX/TX: '+str(round((ratio or 0.0)*100,1)).replace('.',',')+'%;')
-            if no_reply if False else True:
-                pass
             if tail_packets:
                 if no_reply:
                     parts.append('Исходящих пакетов без ответа: '+str(tail_packets)+';')
