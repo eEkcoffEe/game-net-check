@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import asyncio
 import io
@@ -25,8 +25,8 @@ APP = FastAPI(title="GameNetCheck Live")
 APP.mount("/static", StaticFiles(directory=str(STATIC)), name="static")
 DIAG = LiveDiagnostics()
 COLLECTOR_STATUS = {
-    "etw": {"state": "остановлен", "detail": "ETW-сборщик не запущен", "events": 0, "lost": 0},
-    "npcap": {"state": "остановлен", "detail": "Npcap-захват не запущен", "packets": 0, "lost": 0},
+    "etw": {"state": "РѕСЃС‚Р°РЅРѕРІР»РµРЅ", "detail": "ETW-СЃР±РѕСЂС‰РёРє РЅРµ Р·Р°РїСѓС‰РµРЅ", "events": 0, "lost": 0},
+    "npcap": {"state": "РѕСЃС‚Р°РЅРѕРІР»РµРЅ", "detail": "Npcap-Р·Р°С…РІР°С‚ РЅРµ Р·Р°РїСѓС‰РµРЅ", "packets": 0, "lost": 0},
 }
 STATE = {"process": "", "pid": None, "local_ip": "", "interface": ""}
 STOP = threading.Event()
@@ -48,7 +48,7 @@ def find_interface_for_ip(conf, local_ip):
         or local_ip in getattr(iface, "ips", {}).get(4, [])
     ]
     if len(matches) != 1:
-        raise RuntimeError(f"Не найден однозначный интерфейс для {local_ip}")
+        raise RuntimeError(f"РќРµ РЅР°Р№РґРµРЅ РѕРґРЅРѕР·РЅР°С‡РЅС‹Р№ РёРЅС‚РµСЂС„РµР№СЃ РґР»СЏ {local_ip}")
     return matches[0]
 
 
@@ -80,7 +80,7 @@ def processes():
 def index():
     path = STATIC / "index.html"
     if not path.exists():
-        raise HTTPException(404, "Интерфейс не найден")
+        raise HTTPException(404, "РРЅС‚РµСЂС„РµР№СЃ РЅРµ РЅР°Р№РґРµРЅ")
     return FileResponse(path)
 
 
@@ -107,16 +107,16 @@ def api_status():
 async def api_start(payload: dict):
     global MONITORING_ACTIVE
     if MONITORING_ACTIVE or DIAG.running:
-        raise HTTPException(409, "Мониторинг уже запущен")
+        raise HTTPException(409, "РњРѕРЅРёС‚РѕСЂРёРЅРі СѓР¶Рµ Р·Р°РїСѓС‰РµРЅ")
     process = (payload.get("process") or "").strip()
     pid = payload.get("pid")
     local_ip = (payload.get("local_ip") or "").strip()
     if not process and not pid:
-        raise HTTPException(400, "Выберите процесс или укажите имя EXE")
+        raise HTTPException(400, "Р’С‹Р±РµСЂРёС‚Рµ РїСЂРѕС†РµСЃСЃ РёР»Рё СѓРєР°Р¶РёС‚Рµ РёРјСЏ EXE")
     if not local_ip:
-        raise HTTPException(400, "Выберите локальный IP")
+        raise HTTPException(400, "Р’С‹Р±РµСЂРёС‚Рµ Р»РѕРєР°Р»СЊРЅС‹Р№ IP")
     if local_ip not in local_ips():
-        raise HTTPException(400, "Локальный IP недоступен")
+        raise HTTPException(400, "Р›РѕРєР°Р»СЊРЅС‹Р№ IP РЅРµРґРѕСЃС‚СѓРїРµРЅ")
     STATE.update({"process": process, "pid": pid, "local_ip": local_ip})
     resolved_pid = resolve_pid()
     if resolved_pid is not None:
@@ -126,7 +126,7 @@ async def api_start(payload: dict):
     MONITORING_ACTIVE = True
     DIAG.start()
     start_collectors()
-    DIAG.log("monitor", f"Мониторинг {process or pid} на {local_ip}")
+    DIAG.log("monitor", f"РњРѕРЅРёС‚РѕСЂРёРЅРі {process or pid} РЅР° {local_ip}")
     return {"ok": True}
 
 
@@ -137,7 +137,7 @@ def api_stop():
     DIAG.stop()
     stop_collectors()
     MONITORING_ACTIVE = False
-    DIAG.log("monitor", "Мониторинг остановлен пользователем")
+    DIAG.log("monitor", "РњРѕРЅРёС‚РѕСЂРёРЅРі РѕСЃС‚Р°РЅРѕРІР»РµРЅ РїРѕР»СЊР·РѕРІР°С‚РµР»РµРј")
     return {"ok": True}
 
 
@@ -232,10 +232,10 @@ def start_collectors():
         start_etw()
         start_npcap()
     else:
-        COLLECTOR_STATUS["etw"]["state"] = "недоступен"
-        COLLECTOR_STATUS["etw"]["detail"] = "Live-сборщики доступны в Windows"
-        COLLECTOR_STATUS["npcap"]["state"] = "недоступен"
-        COLLECTOR_STATUS["npcap"]["detail"] = "Live-сборщики доступны в Windows"
+        COLLECTOR_STATUS["etw"]["state"] = "РЅРµРґРѕСЃС‚СѓРїРµРЅ"
+        COLLECTOR_STATUS["etw"]["detail"] = "Live-СЃР±РѕСЂС‰РёРєРё РґРѕСЃС‚СѓРїРЅС‹ РІ Windows"
+        COLLECTOR_STATUS["npcap"]["state"] = "РЅРµРґРѕСЃС‚СѓРїРµРЅ"
+        COLLECTOR_STATUS["npcap"]["detail"] = "Live-СЃР±РѕСЂС‰РёРєРё РґРѕСЃС‚СѓРїРЅС‹ РІ Windows"
 
 
 def start_etw():
@@ -243,17 +243,17 @@ def start_etw():
     if not exe.exists():
         exe = ROOT / "collectors" / "bin" / "Release" / "net8.0" / "EtwCollector.exe"
     if not exe.exists():
-        COLLECTOR_STATUS["etw"]["state"] = "не найден"
-        COLLECTOR_STATUS["etw"]["detail"] = "Не собран EtwCollector.exe"
-        DIAG.log("collector_error", "ETW-сборщик не найден", {"path": str(exe)})
+        COLLECTOR_STATUS["etw"]["state"] = "РЅРµ РЅР°Р№РґРµРЅ"
+        COLLECTOR_STATUS["etw"]["detail"] = "РќРµ СЃРѕР±СЂР°РЅ EtwCollector.exe"
+        DIAG.log("collector_error", "ETW-СЃР±РѕСЂС‰РёРє РЅРµ РЅР°Р№РґРµРЅ", {"path": str(exe)})
         return
     def run():
         global ETW_PROCESS
         try:
             ETW_PROCESS = subprocess.Popen([str(exe)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                            text=True, cwd=str(exe.parent))
-            COLLECTOR_STATUS["etw"]["state"] = "работает"
-            COLLECTOR_STATUS["etw"]["detail"] = "ETW-события получаются"
+            COLLECTOR_STATUS["etw"]["state"] = "СЂР°Р±РѕС‚Р°РµС‚"
+            COLLECTOR_STATUS["etw"]["detail"] = "ETW-СЃРѕР±С‹С‚РёСЏ РїРѕР»СѓС‡Р°СЋС‚СЃСЏ"
             for line in ETW_PROCESS.stdout:
                 if STOP.is_set():
                     break
@@ -262,9 +262,9 @@ def start_etw():
                 except json.JSONDecodeError:
                     pass
         except Exception as exc:
-            COLLECTOR_STATUS["etw"]["state"] = "ошибка"
+            COLLECTOR_STATUS["etw"]["state"] = "РѕС€РёР±РєР°"
             COLLECTOR_STATUS["etw"]["detail"] = str(exc)
-            DIAG.log("collector_error", "Ошибка запуска ETW-сборщика", {"error": str(exc)})
+            DIAG.log("collector_error", "РћС€РёР±РєР° Р·Р°РїСѓСЃРєР° ETW-СЃР±РѕСЂС‰РёРєР°", {"error": str(exc)})
     t = threading.Thread(target=run, daemon=True, name="etw")
     t.start()
     THREADS.append(t)
@@ -322,9 +322,9 @@ def start_npcap():
         conf.use_pcap = True
         get_windows_if_list()
     except Exception as exc:
-        COLLECTOR_STATUS["npcap"]["state"] = "не найден"
-        COLLECTOR_STATUS["npcap"]["detail"] = f"Npcap или Scapy недоступны: {exc}"
-        DIAG.log("collector_error", "Npcap недоступен", {"error": str(exc)})
+        COLLECTOR_STATUS["npcap"]["state"] = "РЅРµ РЅР°Р№РґРµРЅ"
+        COLLECTOR_STATUS["npcap"]["detail"] = f"Npcap РёР»Рё Scapy РЅРµРґРѕСЃС‚СѓРїРЅС‹: {exc}"
+        DIAG.log("collector_error", "Npcap РЅРµРґРѕСЃС‚СѓРїРµРЅ", {"error": str(exc)})
         return
     def run():
         global NPCAP_SNIFFER
@@ -335,9 +335,9 @@ def start_npcap():
             iface = find_interface_for_ip(conf, local_ip)
             STATE["interface"] = iface.name
             adapter_name = getattr(iface, "description", None) or iface.name
-            COLLECTOR_STATUS["npcap"]["state"] = "работает"
-            COLLECTOR_STATUS["npcap"]["detail"] = f"Npcap-захват получен: {adapter_name}"
-            DIAG.log("collector", "Выбран интерфейс Npcap", {"interface": adapter_name, "ip": local_ip})
+            COLLECTOR_STATUS["npcap"]["state"] = "СЂР°Р±РѕС‚Р°РµС‚"
+            COLLECTOR_STATUS["npcap"]["detail"] = f"Npcap-Р·Р°С…РІР°С‚ РїРѕР»СѓС‡РµРЅ: {adapter_name}"
+            DIAG.log("collector", "Р’С‹Р±СЂР°РЅ РёРЅС‚РµСЂС„РµР№СЃ Npcap", {"interface": adapter_name, "ip": local_ip})
             def packet(packet):
                 if STOP.is_set():
                     return
@@ -356,42 +356,17 @@ def start_npcap():
                     flags = 0
                     try:
                         from scapy.all import DNS
-                        def dn(x):
-                            if isinstance(x, bytes):
-                                x = x.decode("utf-8", "ignore")
-                            return str(x).rstrip(".").lower()
                         if DNS in packet and getattr(packet[DNS], "qr", 0) == 1:
                             qname = ""
                             if getattr(packet[DNS], "qd", None) is not None:
-                                qname = dn(packet[DNS].qd.qname)
+                                qname = str(packet[DNS].qd.qname).rstrip(".").lower()
                             answers = [packet[DNS].an[i] for i in range(getattr(packet[DNS], "ancount", 0))]
-                            cname = {}
-                            arec = {}
+                            ttls = [getattr(rr, "ttl", 300) for rr in answers] or [300]
+                            min_ttl = min(ttls) if ttls else 300
                             for rr in answers:
-                                name = dn(rr.rrname)
-                                if getattr(rr, "type", None) == 5:
-                                    cname[name] = (dn(rr.rdata), getattr(rr, "ttl", 300))
-                                elif getattr(rr, "type", None) == 1:
-                                    arec.setdefault(name, []).append((str(rr.rdata), getattr(rr, "ttl", 300)))
-                            if qname:
-                                chain = [qname]
-                                seen = {qname}
-                                cur = qname
-                                while cur in cname and cname[cur][0] not in seen:
-                                    cur = cname[cur][0]
-                                    chain.append(cur)
-                                    seen.add(cur)
-                                ttl = min([cname[n][1] for n in chain[:-1]] + [t for _, t in [x for x in []]], default=300)
-                                # gather ttl from cname records in chain plus final A
-                                ttls = [cname[n][1] for n in chain[:-1] if n in cname]
-                                final_name = chain[-1]
-                                for ip, a_ttl in arec.get(final_name, []):
-                                    all_ttl = ttls + [a_ttl]
-                                    DIAG.observe_dns(qname, ip, min(all_ttl) if all_ttl else 300, time.time())
-                            else:
-                                for rr in answers:
-                                    if getattr(rr, "type", None) == 1:
-                                        DIAG.observe_dns(dn(rr.rrname), str(rr.rdata), getattr(rr, "ttl", 300), time.time())
+                                if getattr(rr, "type", None) == 1:
+                                    domain = qname if qname else str(rr.rrname).rstrip(".").lower()
+                                    DIAG.observe_dns(domain, str(rr.rdata), min_ttl, time.time())
                     except Exception:
                         pass
                 else:
@@ -405,13 +380,26 @@ def start_npcap():
                     return
                 handle_npcap_packet(local_ip, proto, local_port, remote_ip, remote_port, outgoing,
                                     payload or len(bytes(packet)), flags)
+                if proto == 6 and outgoing:
+                    try:
+                        import sys
+                        sys.path.insert(0, str(ROOT / "scripts"))
+                        from names import clienthello_names
+                        raw = bytes(packet[TCP].payload) if (TCP in packet) else b""
+                        if raw:
+                            names = clienthello_names(raw)
+                            if names:
+                                key = ownership_key(proto, local_ip, local_port, remote_ip, remote_port)
+                                DIAG.observe_tls_sni(key, names[0])
+                    except Exception:
+                        pass
             NPCAP_SNIFFER = AsyncSniffer(iface=iface, filter=f"host {STATE['local_ip']}",
                                          prn=packet, store=False)
             NPCAP_SNIFFER.start()
         except Exception as exc:
-            COLLECTOR_STATUS["npcap"]["state"] = "ошибка"
+            COLLECTOR_STATUS["npcap"]["state"] = "РѕС€РёР±РєР°"
             COLLECTOR_STATUS["npcap"]["detail"] = str(exc)
-            DIAG.log("collector_error", "Ошибка захвата Npcap", {"error": str(exc)})
+            DIAG.log("collector_error", "РћС€РёР±РєР° Р·Р°С…РІР°С‚Р° Npcap", {"error": str(exc)})
     t = threading.Thread(target=run, daemon=True, name="npcap")
     t.start()
     THREADS.append(t)
@@ -437,8 +425,8 @@ def stop_collectors():
         if thread is not threading.current_thread():
             thread.join(timeout=2)
     THREADS = []
-    COLLECTOR_STATUS["etw"]["state"] = "остановлен"
-    COLLECTOR_STATUS["npcap"]["state"] = "остановлен"
+    COLLECTOR_STATUS["etw"]["state"] = "РѕСЃС‚Р°РЅРѕРІР»РµРЅ"
+    COLLECTOR_STATUS["npcap"]["state"] = "РѕСЃС‚Р°РЅРѕРІР»РµРЅ"
 
 
 if __name__ == "__main__":
