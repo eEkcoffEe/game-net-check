@@ -172,6 +172,7 @@ def podkop_candidates():
 async def events():
     async def stream():
         while True:
+            DIAG.tick()
             yield f"data: {json.dumps(DIAG.snapshot(), ensure_ascii=False, default=str)}\n\n"
             await asyncio.sleep(1)
     return StreamingResponse(stream(), media_type="text/event-stream",
