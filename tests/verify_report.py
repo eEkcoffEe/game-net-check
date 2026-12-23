@@ -182,8 +182,6 @@ rows, meta, html = run_case(recs, pm, utc_offset=0)
 check(not any(x.get('NeedsAttention') for x in rows), 'normal exchange not marked as needing attention')
 check('Обоснованных кандидатов для проверки через прокси не найдено. Это не подтверждает доступность всех ресурсов.' in html, 'clean HTML shows explicit no-findings message')
 
-print('ALL_OK' if ok else 'ALL_FAIL')
-sys.exit(0 if ok else 1)
 # End-to-end UDP regression tests
 def check_udp_report(ports, mode, expected_candidates):
     records = []
@@ -313,3 +311,5 @@ def check_udp_report(ports, mode, expected_candidates):
 check_udp_report([40020, 40021], 'no-reply', 2)
 check_udp_report([40022], 'no-reply', 0)
 check_udp_report([40023], 'normal', 0)
+print('ALL_OK' if ok else 'ALL_FAIL')
+sys.exit(0 if ok else 1)
