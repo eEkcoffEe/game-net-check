@@ -203,13 +203,22 @@ class LiveDiagnostics:
         if fake_ip(c["remote_ip"]) or ipaddress.ip_address(c["remote_ip"]).is_private:
             c["candidate"] = False
             return
-        ident = c["domain"] or c["remote_ip"] + "/32"
+        ident = c["remote_ip"] + "/32"
         if ident not in self.candidates:
-            self.candidates[ident] = {"value": ident, "reason": c["finding"], "connections": [c["key"]],
-                                      "recommendation": c["recommendation"]}
+            self.candidates[ident] = {
+                "value": c["domain"] or ident, "ip": ident, "domain": c["domain"] or "", "domain_source": c.get("domain_source", ""),
+                "reason": c["finding"], "recommendation": c["recommendation"], "connections": [c["key"]],
+            }
             self.log("candidate", "Добавлен кандидат для проверки прокси", {"value": ident})
-        elif c["key"] not in self.candidates[ident]["connections"]:
-            self.candidates[ident]["connections"].append(c["key"])
+        else:
+            cand = self.candidates[ident]
+            if c["key"] not in cand["connections"]:
+                cand["connections"].append(c["key"])
+            cand["value"] = c["domain"] or ident
+            cand["domain"] = c.get("domain", "")
+            cand["domain_source"] = c.get("domain_source", "")
+            cand["reason"] = c["finding"]
+            cand["recommendation"] = c["recommendation"]
 
     def apply_dns_cache(self, c, now=None):
         if c.get("domain_source") == "TLS SNI":

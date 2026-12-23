@@ -79,6 +79,31 @@ function fmt(value) {
     return value ? date.toLocaleTimeString() : "";
 }
 
+function isPublicIpv4(ip) {
+    const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/32$/.exec(String(ip));
+    if (!match) return false;
+    const octets = match.slice(1, 5).map(Number);
+    if (octets.some((value) => value < 0 || value > 255)) return false;
+    const [a, b, c, d] = octets;
+    if (a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) ||
+        (a === 192 && b === 168) || (a === 198 && b === 18) || (a === 100 && b >= 64 && b <= 127) ||
+        a >= 224) return false;
+    return true;
+}
+
+function candidateIp(candidate) {
+    const ip = candidate.ip || candidate.value;
+    return /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\/32$/.test(ip) ? ip : null;
+}
+
+function candidateDomains(candidate) {
+    const source = candidate.domain_source || "";
+    const domain = candidate.domain || "";
+    if (source !== "DNS" && source !== "TLS SNI") return [];
+    if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(domain)) return [];
+    return [domain];
+}
+
 function render() {
     const tableWrap = $(".tablewrap");
     const tableScroll = tableWrap ? { top: tableWrap.scrollTop, left: tableWrap.scrollLeft } : null;
@@ -111,9 +136,12 @@ function render() {
             <td>${esc(connection.status)}</td><td>${esc(connection.finding)}</td><td>${esc(connection.recommendation)}</td>
         </tr>`).join("");
 
-    $("#candidates").innerHTML = (snapshot.candidates || []).map((candidate) =>
-        `<div><b>${esc(candidate.value)}</b> — ${esc(candidate.reason)}<br><small>${esc(candidate.recommendation)} · соединений: ${(candidate.connections || []).length}</small></div>`
-    ).join("") || "Нет кандидатов";
+    $("#candidates").innerHTML = (snapshot.candidates || []).map((candidate) => {
+        const ip = candidateIp(candidate) || candidate.value || "—";
+        const domain = candidate.domain || "—";
+        const source = candidate.domain_source || "—";
+        return `<div><b>${esc(ip)}</b> · домен: ${esc(domain)}<br><small>источник: ${esc(source)} · причина: ${esc(candidate.reason)}<br><small>${esc(candidate.recommendation)} · соединений: ${(candidate.connections || []).length}</small></small></div>`;
+    }).join("") || "Нет кандидатов";
 
     $("#events").innerHTML = (snapshot.events || []).map((event) =>
         `<div class="event">${fmt(event.time)} [${esc(event.kind)}] ${esc(event.message)}</div>`
@@ -169,21 +197,38 @@ function bindEvents() {
     $("#filter").onchange = render;
     $("#search").oninput = render;
 
-    function candidateValues() {
-        return (snapshot.candidates || []).map((candidate) => candidate.value);
+    function uniqueLines(values) {
+        return [...new Set(values.filter((value) => String(value).trim() !== ""))];
     }
 
     async function copy(text) {
         await navigator.clipboard.writeText(text);
     }
 
-    $("#copyIP").onclick = () => copy(candidateValues()
-        .filter((value) => /^\d+\.\d+\.\d+\.\d+(\/32)?$/.test(value))
-        .join("\n"));
-    $("#copyDomains").onclick = () => copy(candidateValues()
-        .filter((value) => !/^\d+\.\d+/.test(value))
-        .join("\n"));
-    $("#download").onclick = () => { location.href = "/api/candidates/podkop"; };
+    $("#copyIP").onclick = () => copy(uniqueLines((snapshot.candidates || [])
+        .map((candidate) => candidateIp(candidate))
+        .reduce((all, values) => all.concat(values), [])
+        .filter((ip) => isPublicIpv4(ip)).join("\n")));
+    $("#copyDomains").onclick = () => copy(uniqueLines((snapshot.candidates || [])
+        .map((candidate) => candidateDomains(candidate))
+        .reduce((all, values) => all.concat(values), [])
+        .join("\n")));
+    $("#download").onclick = () => {
+        const lines = uniqueLines((snapshot.candidates || [])
+            .map((candidate) => candidateIp(candidate))
+            .filter((ip) => isPublicIpv4(ip))
+            .map((ip) => ip + "/32")
+            .concat((snapshot.candidates || [])
+                .map((candidate) => candidateDomains(candidate))
+                .reduce((all, values) => all.concat(values), [])));
+        const blob = new Blob([lines.join("\n") + "\n"], { type: "text/plain;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = "podkop-candidates.txt";
+        link.click();
+        URL.revokeObjectURL(url);
+    };
 }
 
 function boot() {
