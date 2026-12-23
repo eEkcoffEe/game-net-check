@@ -148,10 +148,11 @@ check(all(r['Candidate'] is False for r in rows), '13. different processes: not 
 # 14. Different remote IP — not combined
 rows = [
     make_row(ip='93.184.216.34', local_port='57257'),
-    make_row(ip='10.0.0.1', local_port='57258', scope_val='Локальный/служебный адрес'),
+    make_row(ip='8.8.8.8', local_port='57258'),
 ]
 paired.correlate_udp_attempts(rows)
-check(all(r['Candidate'] is False for r in rows), '14. different IP/scope: not combined')
+check(all(not r['Candidate'] for r in rows),
+      '14. different public IPs: not combined')
 
 # 15. Different remote port — not combined
 rows = [
@@ -162,24 +163,36 @@ paired.correlate_udp_attempts(rows)
 check(all(r['Candidate'] is False for r in rows), '15. different remote port: not combined')
 
 # 16. Fake-IP — not candidate
-rows = [make_row(ip='198.18.0.1', scope_val='Fake-IP: нужен журнал Podkop')]
+rows = [
+    make_row(ip='198.18.0.1', scope_val='Fake-IP: нужен журнал Podkop', local_port=p)
+    for p in ('57257', '57258')
+]
 paired.correlate_udp_attempts(rows)
-check(rows[0]['Candidate'] is False, '16. Fake-IP: not candidate')
+check(all(not r['Candidate'] for r in rows), '16. Fake-IP: not candidate')
 
 # 17. Local IP — not candidate
-rows = [make_row(ip='192.168.1.5', scope_val='Локальный/служебный адрес')]
+rows = [
+    make_row(ip='192.168.1.5', scope_val='Локальный/служебный адрес', local_port=p)
+    for p in ('57257', '57258')
+]
 paired.correlate_udp_attempts(rows)
-check(rows[0]['Candidate'] is False, '17. local IP: not candidate')
+check(all(not r['Candidate'] for r in rows), '17. local IP: not candidate')
 
 # 18. Ambiguous process mapping — not candidate
-rows = [make_row(ambiguous=True)]
+rows = [
+    make_row(ambiguous=True, local_port=p)
+    for p in ('57257', '57258')
+]
 paired.correlate_udp_attempts(rows)
-check(rows[0]['Candidate'] is False, '18. ambiguous: not candidate')
+check(all(not r['Candidate'] for r in rows), '18. ambiguous: not candidate')
 
 # 19. NetLimiter match — not boosted by new algorithm
-rows = [make_row(match='Только IP; слабая привязка NetLimiter')]
+rows = [
+    make_row(match='Только IP; слабая привязка NetLimiter', local_port=p)
+    for p in ('57257', '57258')
+]
 paired.correlate_udp_attempts(rows)
-check(rows[0]['Candidate'] is False, '19. NetLimiter match: not boosted')
+check(all(not r['Candidate'] for r in rows), '19. NetLimiter: not candidate')
 
 # 20. Repeated correlation call — no duplicate diagnostic messages
 rows = [
@@ -203,20 +216,24 @@ paired.correlate_udp_attempts(rows)
 proxy_rows, _, _ = paired.build_proxy_table(rows)
 check(len(proxy_rows) == 1, '21. proxy table: one group')
 g = proxy_rows[0]
-check('Продолжительная отправка UDP без ответа' not in g['Краткая причина']
-      or 'Выраженная асимметрия UDP-трафика' in g['Краткая причина']
-      or 'Прекращение ответов UDP' in g['Краткая причина']
-      or 'Повторные подозрительные UDP-подключения' in g['Краткая причина'],
-      '21. proxy table: UDP reasons present')
+check(
+    'Повторные подозрительные UDP-подключения (2)' in g['Краткая причина'],
+    '21. proxy table: repeated UDP reason present'
+)
 check(g['Действие'] == 'Сравнить подключение напрямую и через прокси',
       '21. proxy table: action for repeated UDP')
 
 # 22. Asymmetry alone does not make candidate via correlate_udp_attempts
-rows = [make_row(local_port='57257')]
-rows[0]['UdpAsymmetric'] = True
-rows[0]['UdpSuspicious'] = False
+rows = [
+    make_row(local_port=p, udp_suspicious=False)
+    for p in ('57257', '57258')
+]
+for r in rows:
+    r['UdpAsymmetric'] = True
+
 paired.correlate_udp_attempts(rows)
-check(rows[0]['Candidate'] is False, '22. asymmetry alone: not candidate')
+check(all(not r['Candidate'] for r in rows),
+      '22. asymmetry alone: not candidate')
 
 print('ALL_OK' if ok else 'ALL_FAIL')
 sys.exit(0 if ok else 1)
