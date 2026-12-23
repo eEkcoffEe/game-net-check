@@ -188,26 +188,43 @@ def check_udp_report(ports, mode, expected_candidates):
     proc_rows = []
     remote_port = 15068
 
-    for lp in ports:
+    if mode == 'strong':
+        lp = ports[0]
         path = f'{L}:{lp} -> {R}:{remote_port}'
-
-        for i in range(21):
-            t = base + i * 0.3
-
-            records.append((
-                t, 1, eth(ipv4(L, R, 17,
-                udp(lp, remote_port, b'test')))
-            ))
+        for i in range(15):
+            t = base + i * 0.2
+            records.append((t, 1, eth(ipv4(L, R, 17, udp(lp, remote_port, b'test')))))
             proc_rows.append(pm_row(t, 'UDP Send', path))
+        for i in range(8):
+            t = base + 0.1 + i * 0.4
+            records.append((t, 1, eth(ipv4(R, L, 17, udp(remote_port, lp, b'reply')))))
+            proc_rows.append(pm_row(t, 'UDP Receive', path))
+        last_rx = base + 0.1 + 7 * 0.4
+        for i in range(119):
+            t = base + 3.1 + i * (24.482 / 118.0)
+            records.append((t, 1, eth(ipv4(L, R, 17, udp(lp, remote_port, b'test')))))
+            proc_rows.append(pm_row(t, 'UDP Send', path))
+    else:
+        for lp in ports:
+            path = f'{L}:{lp} -> {R}:{remote_port}'
 
-            if mode == 'normal':
+            for i in range(21):
+                t = base + i * 0.3
+
                 records.append((
-                    t + 0.1, 1, eth(ipv4(R, L, 17,
-                    udp(remote_port, lp, b'reply')))
+                    t, 1, eth(ipv4(L, R, 17,
+                    udp(lp, remote_port, b'test')))
                 ))
-                proc_rows.append(
-                    pm_row(t + 0.1, 'UDP Receive', path)
-                )
+                proc_rows.append(pm_row(t, 'UDP Send', path))
+
+                if mode == 'normal':
+                    records.append((
+                        t + 0.1, 1, eth(ipv4(R, L, 17,
+                        udp(remote_port, lp, b'reply')))
+                    ))
+                    proc_rows.append(
+                        pm_row(t + 0.1, 'UDP Receive', path)
+                    )
 
     records.sort(key=lambda x: x[0])
 
@@ -288,13 +305,25 @@ def check_udp_report(ports, mode, expected_candidates):
             f'UDP {mode}: HTML diagnostics'
         )
 
-        if mode != 'normal':
+        if mode == 'no-reply':
             check(
                 'Исходящих пакетов без ответа' in report,
                 f'UDP {mode}: HTML no-reply label'
             )
 
-        if expected_candidates:
+        if mode == 'strong':
+            r = rows[0]
+            check(r.get('Candidate') is True, 'UDP strong: candidate')
+            check(r.get('UdpAsymmetric') is True, 'UDP strong: asymmetric')
+            check(r.get('UdpReplyStopped') is True, 'UDP strong: reply stopped')
+            check(r.get('UdpTailPackets') == 119, 'UDP strong: tail packets')
+            check(abs(r.get('UdpTailSeconds', 0) - 24.482) < 0.01, 'UDP strong: tail seconds')
+            check(r.get('UdpRepeatedAttempts', 0) == 0, 'UDP strong: no repeated attempts')
+            check(len(candidates) == 1, 'UDP strong: one candidate in csv')
+            check(R + '/32' in rules, 'UDP strong: podkop rule')
+            check('выраженная аномалия' in report, 'UDP strong: html anomaly')
+
+        if expected_candidates and mode != 'strong':
             check(
                 all(r.get('UdpRepeatedAttempts') == 2
                     for r in candidates),
@@ -311,5 +340,6 @@ def check_udp_report(ports, mode, expected_candidates):
 check_udp_report([40020, 40021], 'no-reply', 2)
 check_udp_report([40022], 'no-reply', 0)
 check_udp_report([40023], 'normal', 0)
+check_udp_report([40024], 'strong', 1)
 print('ALL_OK' if ok else 'ALL_FAIL')
 sys.exit(0 if ok else 1)
