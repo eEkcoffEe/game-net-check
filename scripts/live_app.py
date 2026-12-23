@@ -403,9 +403,9 @@ def start_npcap():
                                     seen.add(cur)
                                 ttls = [cname[n][1] for n in chain[:-1] if n in cname]
                                 final_name = chain[-1]
-                                for ip, a_ttl in arec.get(final_name, []):
+                                for resolved_ip, a_ttl in arec.get(final_name, []):
                                     all_ttl = ttls + [a_ttl]
-                                    DIAG.observe_dns(qname, ip, min(all_ttl) if all_ttl else 300, time.time())
+                                    DIAG.observe_dns(qname, resolved_ip, min(all_ttl) if all_ttl else 300, time.time())
                             else:
                                 for rr in answers:
                                     if getattr(rr, "type", None) == 1:
