@@ -22,7 +22,7 @@ function render(){
  const coll=snapshot.collectors||{}; const dur=snapshot.duration||0;
  $('#status').textContent=`ETW: ${coll.etw?.state||'—'} · Npcap: ${coll.npcap?.state||'—'} · ${String(Math.floor(dur/60)).padStart(2,'0')}:${String(dur%60).padStart(2,'0')}`;
 }
-async function refresh(){try{snapshot=await api('/api/status');render()}catch(e){$('#status').textContent='Сервер недоступен'}} 
+async function refresh(){try{snapshot=await api('/api/status');render()}catch(e){$('#status').textContent='Сервер недоступен'}}
 $('#start').onclick=async()=>{let process=$('#process').value,manual=$('#manual').value.trim();let pid=null;if(/^\\d+$/.test(manual))pid=Number(manual);else if(manual)process=manual;try{await api('/api/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({process,pid,local_ip:$('#ip').value})});await refresh()}catch(e){alert(e.message)}};
 $('#stop').onclick=()=>api('/api/stop',{method:'POST'}).then(refresh);
 $('#clear').onclick=()=>api('/api/clear',{method:'POST'}).then(refresh);
