@@ -235,5 +235,50 @@ paired.correlate_udp_attempts(rows)
 check(all(not r['Candidate'] for r in rows),
       '22. asymmetry alone: not candidate')
 
+# 23. UDP threshold boundary tests
+
+m = paired.udp_metrics([
+    pkt(float(i), True) for i in range(19)
+])
+check(not m['UdpSuspicious'],
+      '23. boundary: 19 packets')
+
+m = paired.udp_metrics([
+    pkt(i * 5.0 / 19, True) for i in range(20)
+])
+check(m['UdpSuspicious'],
+      '24. boundary: 20 packets over 5 seconds')
+check(m['UdpTailSeconds'] == 5.0,
+      '24. boundary: no-reply duration')
+
+m = paired.udp_metrics([
+    pkt(i * 4.9 / 19, True) for i in range(20)
+])
+check(not m['UdpSuspicious'],
+      '25. boundary: duration below 5 seconds')
+
+m = paired.udp_metrics(
+    [pkt(0.0, True), pkt(0.5, False)]
+    + [pkt(1.0 + i * 0.5, True) for i in range(9)]
+)
+check(not m['UdpReplyStopped'],
+      '26. boundary: 9 tail packets')
+
+m = paired.udp_metrics(
+    [pkt(0.0, True), pkt(0.5, False)]
+    + [pkt(1.0 + i * 3.0 / 9, True)
+       for i in range(10)]
+)
+check(m['UdpReplyStopped'],
+      '27. boundary: 10 tail packets over 3 seconds')
+
+m = paired.udp_metrics(
+    [pkt(0.0, True), pkt(0.5, False)]
+    + [pkt(60.0 + i * 0.1, True)
+       for i in range(10)]
+)
+check(not m['UdpReplyStopped'],
+      '28. long pause followed by short burst')
+
 print('ALL_OK' if ok else 'ALL_FAIL')
 sys.exit(0 if ok else 1)
