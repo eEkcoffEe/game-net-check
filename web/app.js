@@ -201,18 +201,63 @@ function bindEvents() {
         return [...new Set(values.filter((value) => String(value).trim() !== ""))];
     }
 
-    async function copy(text) {
-        await navigator.clipboard.writeText(text);
+    function copyToClipboard(text) {
+        if (navigator.clipboard && window.isSecureContext) {
+            return navigator.clipboard.writeText(text);
+        }
+        return new Promise((resolve, reject) => {
+            const textarea = document.createElement("textarea");
+            textarea.value = text;
+            textarea.setAttribute("readonly", "");
+            textarea.style.position = "fixed";
+            textarea.style.left = "-9999px";
+            document.body.appendChild(textarea);
+            textarea.select();
+            try {
+                const ok = document.execCommand("copy");
+                document.body.removeChild(textarea);
+                ok ? resolve() : reject(new Error("execCommand copy failed"));
+            } catch (error) {
+                document.body.removeChild(textarea);
+                reject(error);
+            }
+        });
     }
 
-    $("#copyIP").onclick = () => copy(uniqueLines((snapshot.candidates || [])
+    function showCopyToast(message) {
+        let toast = $("#copy-toast");
+        if (!toast) {
+            toast = document.createElement("div");
+            toast.id = "copy-toast";
+            toast.style.cssText = "position:fixed;right:16px;bottom:16px;z-index:9999;background:#111827;color:white;padding:10px 14px;border-radius:8px;font-size:13px;box-shadow:0 4px 12px rgba(0,0,0,.25)";
+            document.body.appendChild(toast);
+        }
+        toast.textContent = message;
+        toast.style.display = "block";
+        clearTimeout(showCopyToast.timer);
+        showCopyToast.timer = setTimeout(() => { toast.style.display = "none"; }, 2500);
+    }
+
+    async function copyWithToast(values, kind) {
+        const lines = uniqueLines(values);
+        if (!lines.length) {
+            showCopyToast(kind === "ip" ? "Нет IP для копирования" : "Нет доменов для копирования");
+            return;
+        }
+        try {
+            await copyToClipboard(lines.join("\n"));
+            showCopyToast(kind === "ip" ? `Скопировано IP: ${lines.length}` : `Скопировано доменов: ${lines.length}`);
+        } catch (error) {
+            showCopyToast("Не удалось скопировать: " + error.message);
+        }
+    }
+
+    $("#copyIP").onclick = () => copyWithToast((snapshot.candidates || [])
         .map((candidate) => candidateIp(candidate))
-        .reduce((all, values) => all.concat(values), [])
-        .filter((ip) => isPublicIpv4(ip)).join("\n")));
-    $("#copyDomains").onclick = () => copy(uniqueLines((snapshot.candidates || [])
+        .filter((ip) => isPublicIpv4(ip)), "ip");
+    $("#copyDomains").onclick = () => copyWithToast((snapshot.candidates || [])
         .map((candidate) => candidateDomains(candidate))
-        .reduce((all, values) => all.concat(values), [])
-        .join("\n")));
+        .reduce((all, values) => all.concat(values), []), "domains");
     $("#download").onclick = () => {
         const lines = uniqueLines((snapshot.candidates || [])
             .map((candidate) => candidateIp(candidate))
