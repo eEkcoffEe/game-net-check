@@ -351,6 +351,25 @@ def correlate_udp_attempts(rows):
             continue
         groups[(proc,ip,normalize_port(r.get('Port')))].append(r)
     for key,items in groups.items():
+        for r in items:
+            if (
+                r.get('UdpSuspicious')
+                and r.get('UdpAsymmetric')
+                and r.get('UdpReplyStopped')
+                and r.get('UdpTailPackets', 0) >= 50
+                and r.get('UdpTailSeconds', 0) >= 10.0
+            ):
+                r['ProxyIssue'] = True
+                r['Candidate'] = True
+                r['NeedsAttention'] = True
+                r['Recommendation'] = 'Сравнить подключение напрямую и через прокси'
+
+                msg = 'UDP: выраженная аномалия одиночного подключения'
+
+                for field in ('Finding', 'Status'):
+                    value = r.get(field, '')
+                    if msg not in value:
+                        r[field] = (value + ' · ' + msg) if value else msg
         unique_local_ports={normalize_port(r.get('LocalPort')) for r in items if r.get('LocalPort') not in (None,'')}
         if len(unique_local_ports)<UDP_MIN_REPEAT_ATTEMPTS:continue
         count=len(unique_local_ports)

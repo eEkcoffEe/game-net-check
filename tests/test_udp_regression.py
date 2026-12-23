@@ -280,5 +280,33 @@ m = paired.udp_metrics(
 check(not m['UdpReplyStopped'],
       '28. long pause followed by short burst')
 
+# 29. Single strong UDP anomaly becomes candidate
+rows = [make_row(udp_suspicious=True)]
+for r in rows:
+    r['UdpAsymmetric'] = True
+    r['UdpReplyStopped'] = True
+rows[0]['UdpTailPackets'] = 119
+rows[0]['UdpTailSeconds'] = 24.482
+paired.correlate_udp_attempts(rows)
+check(rows[0]['Candidate'] is True, '29. single strong anomaly: candidate')
+
+rows = [make_row(udp_suspicious=True)]
+for r in rows:
+    r['UdpAsymmetric'] = True
+    r['UdpReplyStopped'] = True
+rows[0]['UdpTailPackets'] = 49
+rows[0]['UdpTailSeconds'] = 24.482
+paired.correlate_udp_attempts(rows)
+check(rows[0]['Candidate'] is False, '29b. single anomaly below threshold: not candidate')
+
+rows = [make_row(udp_suspicious=True)]
+for r in rows:
+    r['UdpAsymmetric'] = True
+    r['UdpReplyStopped'] = True
+rows[0]['UdpTailPackets'] = 119
+rows[0]['UdpTailSeconds'] = 9.9
+paired.correlate_udp_attempts(rows)
+check(rows[0]['Candidate'] is False, '29c. single anomaly below duration: not candidate')
+
 print('ALL_OK' if ok else 'ALL_FAIL')
 sys.exit(0 if ok else 1)
