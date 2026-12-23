@@ -276,6 +276,7 @@ function bindEvents() {
 }
 
 function boot() {
+    document.body.classList.add("dark");
     bindEvents();
     init();
     window.setInterval(refresh, 1000);
