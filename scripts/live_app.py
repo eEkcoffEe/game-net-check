@@ -357,10 +357,16 @@ def start_npcap():
                     try:
                         from scapy.all import DNS
                         if DNS in packet and getattr(packet[DNS], "qr", 0) == 1:
-                            for i in range(getattr(packet[DNS], "ancount", 0)):
-                                rr = packet[DNS].an[i]
+                            qname = ""
+                            if getattr(packet[DNS], "qd", None) is not None:
+                                qname = str(packet[DNS].qd.qname).rstrip(".").lower()
+                            answers = [packet[DNS].an[i] for i in range(getattr(packet[DNS], "ancount", 0))]
+                            ttls = [getattr(rr, "ttl", 300) for rr in answers] or [300]
+                            min_ttl = min(ttls) if ttls else 300
+                            for rr in answers:
                                 if getattr(rr, "type", None) == 1:
-                                    DIAG.observe_dns(rr.rrname, str(rr.rdata), getattr(rr, "ttl", 300), time.time())
+                                    domain = qname if qname else str(rr.rrname).rstrip(".").lower()
+                                    DIAG.observe_dns(domain, str(rr.rdata), min_ttl, time.time())
                     except Exception:
                         pass
                 else:
