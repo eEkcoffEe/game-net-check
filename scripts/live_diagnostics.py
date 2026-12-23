@@ -104,6 +104,7 @@ class LiveDiagnostics:
         c = self.connections[key]
         if now is None:
             now = time.time()
+        self.apply_dns_cache(c, now)
         proto = 6 if c["protocol"] == "TCP" else 17
         packets = c["packets"]
         m = paired.metrics(proto, packets)
@@ -207,13 +208,31 @@ class LiveDiagnostics:
         elif c["key"] not in self.candidates[ident]["connections"]:
             self.candidates[ident]["connections"].append(c["key"])
 
+    def apply_dns_cache(self, c, now=None):
+        now = now or time.time()
+        entry = self.dns_cache.get(c["remote_ip"], {})
+        for d in list(entry):
+            if entry[d] <= now:
+                del entry[d]
+        domains = [d for d, exp in entry.items() if exp > now]
+        if len(domains) == 1:
+            c["domain"] = domains[0]
+            c["domain_source"] = "DNS"
+        elif len(domains) > 1:
+            c["domain"] = ""
+            c["domain_source"] = "DNS (ambiguous)"
+
     def observe_dns(self, domain, ip, ttl=300, now=None):
         now = now or time.time()
+        if isinstance(domain, bytes):
+            domain = domain.decode('utf-8', 'ignore')
+        domain = str(domain).rstrip('.').lower()
         entry = self.dns_cache.setdefault(ip, {})
         for d in list(entry):
             if entry[d] <= now:
                 del entry[d]
-        entry[domain] = now + max(1, int(ttl or 300))
+        ttl_val = 300 if ttl is None else int(ttl)
+        entry[domain] = now + (ttl_val if ttl_val > 0 else 0)
         domains = [d for d, exp in entry.items() if exp > now]
         chosen = domains[0] if len(domains) == 1 else ""
         source = "DNS" if chosen else ""
