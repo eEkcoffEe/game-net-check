@@ -138,7 +138,7 @@ def _check_doh(provider,name,typ):
                 request=('GET '+path+'?'+query+' HTTP/1.1\r\n'
                          +'Host: '+host+'\r\n'
                          +'Accept: application/dns-json\r\n'
-                         +'User-Agent: GameNetCheck/1.5\r\n'
+                         +'User-Agent: GameNetCheck/1.6\r\n'
                          +'Connection: close\r\n\r\n').encode('ascii')
                 connection.sendall(request)
                 response=http.client.HTTPResponse(connection)

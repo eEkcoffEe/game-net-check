@@ -172,7 +172,7 @@ def analyze(capture,local_ip,netcsv=None,process='discovery-d.exe',out=None,onli
 
 
 def main():
-    ap=argparse.ArgumentParser(description='GameNetCheck 1.5: Wireshark + Process Monitor / NetLimiter')
+    ap=argparse.ArgumentParser(description='GameNetCheck 1.6: Wireshark + Process Monitor / NetLimiter')
     ap.add_argument('--pcap');ap.add_argument('--input',help='Alias for --pcap')
     ap.add_argument('--csv');ap.add_argument('--local-ip');ap.add_argument('--process',default='')
     ap.add_argument('--mode',choices=['procmon','netlimiter']);ap.add_argument('--procmon-date',help='Date of first network CSV event: YYYY-MM-DD')
@@ -192,7 +192,7 @@ def main():
             import tkinter as tk
             from tkinter import filedialog,simpledialog,messagebox
             root=tk.Tk();root.withdraw()
-            picker=tk.Toplevel(root);picker.title('GameNetCheck 1.5');picker.geometry('480x210');picker.resizable(False,False)
+            picker=tk.Toplevel(root);picker.title('GameNetCheck 1.6');picker.geometry('480x210');picker.resizable(False,False)
             tk.Label(picker,text='Выберите режим работы',font=('Segoe UI',13)).pack(pady=16)
             choice=[]
             def choose(mode):choice.append(mode);picker.destroy()

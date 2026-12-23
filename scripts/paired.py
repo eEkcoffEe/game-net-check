@@ -3,6 +3,14 @@ import bisect,collections,csv,datetime,html,ipaddress,json,math,pathlib
 from csv_modes import detect,appname,field,endpoint,scope
 
 
+UDP_MIN_SENT = 20
+UDP_MIN_SPAN = 5.0
+UDP_MIN_TAIL_PACKETS = 10
+UDP_MIN_TAIL_SECONDS = 3.0
+UDP_MAX_REPLY_RATIO = 0.10
+UDP_MIN_REPEAT_ATTEMPTS = 2
+
+
 def parse_date_time(value):
     value=value.strip().replace(',', '.')
     for fmt in ('%d.%m.%Y %H:%M:%S', '%d.%m.%Y %H:%M:%S.%f', '%Y-%m-%d %H:%M:%S', '%Y-%m-%d %H:%M:%S.%f'):
@@ -103,6 +111,7 @@ def metrics(proto,packets,observed='',ch_times=None):
             after=[i for i,x in enumerate(times) if x>t]
             if not after or all(packets[i][1] for i in after):ch_no_reply+=1
     issues=[];problem=False
+    udp=udp_metrics(packets) if proto==17 else None
     if proto==6:
         if sent and not received:
             issues.append('Наблюдение: попытки TCP-подключения без ответа в захвате');problem=True
@@ -125,6 +134,7 @@ def metrics(proto,packets,observed='',ch_times=None):
     if not issues:issues.append('Недостаточно данных')
     benign_only=all(x.startswith('Наблюдение: есть двусторонний') for x in issues) and not observed and not rst
     attention=bool(issues) and not benign_only
+    if proto==17 and udp and udp['UdpSuspicious']:attention=True
     # conservative proxy signal: no single RST alone, no UDP no-reply, no retransmit-only
     proxy_issue=problem or bool(observed)
     if proto==17 and not observed:proxy_issue=False
@@ -134,6 +144,43 @@ def metrics(proto,packets,observed='',ch_times=None):
         'SpanSeconds':round(span,3),'RST':rst,'Status':' · '.join(dict.fromkeys(issues)),
         'NeedsAttention':attention,'ProxyIssue':proxy_issue,'LateReply':late_reply,'HadReply':bool(received),
         'Problem':problem,'ClientHelloNoReply':ch_no_reply,
+        'UdpReplyRatio':udp['UdpReplyRatio'] if udp else None,
+        'UdpTailPackets':udp['UdpTailPackets'] if udp else 0,
+        'UdpTailSeconds':udp['UdpTailSeconds'] if udp else 0,
+        'UdpNoReply':udp['UdpNoReply'] if udp else False,
+        'UdpAsymmetric':udp['UdpAsymmetric'] if udp else False,
+        'UdpReplyStopped':udp['UdpReplyStopped'] if udp else False,
+        'UdpSuspicious':udp['UdpSuspicious'] if udp else False,
+    }
+
+
+def udp_metrics(packets):
+    sent=[p for p in packets if p[1]];received=[p for p in packets if not p[1]]
+    span=(max(p[0] for p in packets)-min(p[0] for p in packets)) if packets else 0.0
+    sent_count=len(sent);received_count=len(received)
+    reply_ratio=(received_count/sent_count) if sent_count else 0.0
+    last_rx=max(p[0] for p in received) if received else None
+    last_tx=max(p[0] for p in sent) if sent else None
+    first_tx=min(p[0] for p in sent) if sent else None
+    if last_rx is not None:
+        tail_sent=[p for p in sent if p[0]>last_rx]
+        tail_packets=len(tail_sent)
+        tail_seconds=max(0.0,(max(p[0] for p in tail_sent) if tail_sent else last_rx)-(min(p[0] for p in tail_sent) if tail_sent else last_rx))
+    else:
+        tail_packets=sent_count
+        tail_seconds=max(0.0,(last_tx or 0.0)-(first_tx or 0.0)) if sent_count else 0.0
+    no_reply=bool(sent and not received)
+    asymmetric=bool(sent_count>=UDP_MIN_SENT and span>=UDP_MIN_SPAN and received and reply_ratio<=UDP_MAX_REPLY_RATIO)
+    reply_stopped=bool(last_rx is not None and tail_packets>=UDP_MIN_TAIL_PACKETS and tail_seconds>=UDP_MIN_TAIL_SECONDS)
+    suspicious=bool((sent_count>=UDP_MIN_SENT and span>=UDP_MIN_SPAN and not received) or reply_stopped)
+    return {
+        'UdpReplyRatio':round(reply_ratio,4),
+        'UdpTailPackets':tail_packets,
+        'UdpTailSeconds':round(tail_seconds,3),
+        'UdpNoReply':no_reply,
+        'UdpAsymmetric':asymmetric,
+        'UdpReplyStopped':reply_stopped,
+        'UdpSuspicious':suspicious,
     }
 
 
@@ -238,6 +285,18 @@ def flow_row(mode,key,category,domain,name_source,m,all_packets,matched_packets,
     if mode=='netlimiter' and matched:check=(check+'; ' if check else '')+'Сопоставление только по IP.'
     if category_fake(ip):check=(check+'; ' if check else '')+'Fake-IP: для проверки нужен журнал прокси/Podkop.'
     needs=m['NeedsAttention'] if m else False
+    udp_findings=[]
+    if proto==17 and m:
+        if bool(m.get('UdpNoReply')) and bool(m.get('UdpSuspicious')):
+            udp_findings.append('UDP: продолжительная отправка пакетов без ответа')
+        if bool(m.get('UdpAsymmetric')):
+            udp_findings.append('UDP: выраженная асимметрия трафика')
+        if bool(m.get('UdpReplyStopped')):
+            udp_findings.append('UDP: ответы прекратились, исходящие пакеты продолжают отправляться')
+    if udp_findings:
+        finding=(finding+' · '+' · '.join(dict.fromkeys(udp_findings))) if finding else ' · '.join(dict.fromkeys(udp_findings))
+    if proto==17 and m and bool(m.get('UdpSuspicious')):
+        needs=True
     # never substitute selected app when process not established
     proc='; '.join(apps) if (matched and not ambiguous and apps) else ''
     pidtxt='; '.join(pids) if (matched and not ambiguous and pids) else ''
@@ -256,7 +315,58 @@ def flow_row(mode,key,category,domain,name_source,m,all_packets,matched_packets,
         'ClientHelloNoReply':m.get('ClientHelloNoReply',0) if m else 0,
         'Candidate':proxy_issue,'NeedsAttention':needs,'ProxyIssue':bool(m and m.get('ProxyIssue')),
         'LateReply':bool(m and m.get('LateReply')),'HadReply':bool(m and m.get('HadReply')),'Problem':bool(m and m.get('Problem')),
+        'UdpReplyRatio':m.get('UdpReplyRatio',0.0) if m else 0.0,
+        'UdpTailPackets':m.get('UdpTailPackets',0) if m else 0,
+        'UdpTailSeconds':m.get('UdpTailSeconds',0.0) if m else 0.0,
+        'UdpNoReply':bool(m.get('UdpNoReply')) if m else False,
+        'UdpAsymmetric':bool(m.get('UdpAsymmetric')) if m else False,
+        'UdpReplyStopped':bool(m.get('UdpReplyStopped')) if m else False,
+        'UdpSuspicious':bool(m.get('UdpSuspicious')) if m else False,
+        'UdpRepeatedAttempts':0,
+        'Recommendation':'',
     }
+
+
+def normalize_port(value):
+    try:return int(value)
+    except (TypeError,ValueError):return str(value)
+
+
+def correlate_udp_attempts(rows):
+    groups=collections.defaultdict(list)
+    for r in rows:
+        if r.get('Source')!='Поток PCAP':continue
+        if r.get('Protocol')!='UDP':continue
+        if not r.get('Matched'):continue
+        if r.get('Ambiguous'):continue
+        if r.get('Scope')!='Публичный IPv4':continue
+        if not bool(r.get('UdpSuspicious')):continue
+        proc=r.get('Process','')
+        if not proc:continue
+        ip=r.get('IP','')
+        if category_fake(ip):continue
+        if r.get('LocalPort') in (None,''):continue
+        if r.get('Port') in (None,''):continue
+        if str(r.get('Match','')).lower().startswith('только ip'):
+            continue
+        groups[(proc,ip,normalize_port(r.get('Port')))].append(r)
+    for key,items in groups.items():
+        unique_local_ports={normalize_port(r.get('LocalPort')) for r in items if r.get('LocalPort') not in (None,'')}
+        if len(unique_local_ports)<UDP_MIN_REPEAT_ATTEMPTS:continue
+        count=len(unique_local_ports)
+        for r in items:
+            r['ProxyIssue']=True
+            r['Candidate']=True
+            r['NeedsAttention']=True
+            r['UdpRepeatedAttempts']=count
+            r['Recommendation']='Сравнить подключение напрямую и через прокси'
+            finding=r.get('Finding','')
+            msg='UDP: повторяющиеся подозрительные попытки подключения к одному серверу'
+            if msg not in finding:
+                r['Finding']=(finding+' · '+msg) if finding else msg
+            status=r.get('Status','')
+            if msg not in status:
+                r['Status']=(status+' · '+msg) if status else msg
 
 
 def build_proxy_table(rows):
@@ -270,7 +380,7 @@ def build_proxy_table(rows):
         targets=domains if domains else ([ip] if cat=='Публичный IPv4' else [])
         for t in targets:
             key=('domain',t) if domains else ('ip',t)
-            g=groups.setdefault(key,{'target':t,'kind':key[0],'issues':set(),'replies':False,'late':False,'count':0,'proxy':False})
+            g=groups.setdefault(key,{'target':t,'kind':key[0],'issues':set(),'replies':False,'late':False,'count':0,'proxy':False,'udp_repeated':False})
             g['count']+=1
             if r.get('HadReply') or r.get('Received',0)>0:g['replies']=True
             if r.get('LateReply'):g['late']=True
@@ -282,6 +392,15 @@ def build_proxy_table(rows):
             if 'ClientHello' in f and 'не наблюдался' in f:g['issues'].add('TLS ClientHello без ответа')
             if 'Procmon сообщил об ошибке' in f:g['issues'].add('ошибка Procmon')
             if r.get('LateReply'):g['issues'].add('ответ приходил с задержкой')
+            if bool(r.get('UdpNoReply')) and bool(r.get('UdpSuspicious')):
+                g['issues'].add('Продолжительная отправка UDP без ответа')
+            if bool(r.get('UdpAsymmetric')):
+                g['issues'].add('Выраженная асимметрия UDP-трафика')
+            if bool(r.get('UdpReplyStopped')):
+                g['issues'].add('Прекращение ответов UDP')
+            if bool(r.get('UdpRepeatedAttempts')) and int(r.get('UdpRepeatedAttempts',0))>=UDP_MIN_REPEAT_ATTEMPTS:
+                g['issues'].add(f'Повторные подозрительные UDP-подключения ({int(r.get("UdpRepeatedAttempts"))})')
+                g['udp_repeated']=True
     out=[];doms=[];ips=[]
     for g in groups.values():
         if not g['proxy']:continue
@@ -291,6 +410,7 @@ def build_proxy_table(rows):
             if g['replies']:reasons.append('были и ответы')
         else:
             action='Проверить через прокси'
+        if g.get('udp_repeated'):action='Сравнить подключение напрямую и через прокси'
         reason='; '.join(dict.fromkeys(reasons))
         if g['count']>1:reason+=f' (попыток: {g["count"]})'
         label=g['target'] if g['kind']=='domain' else g['target']+'/32'
@@ -372,6 +492,8 @@ def run(capture,source,local_ip,process='',out=None,online=False,procmon_date=No
     if mode=='procmon':
         result.extend(procmon_event_rows(index,flows,process,tolerance))
 
+    correlate_udp_attempts(result)
+
     result.sort(key=lambda r:(not r.get('NeedsAttention',False),not r.get('Matched',False),r.get('IP',''),str(r.get('Port',''))))
     if not any(r.get('Matched') and not r.get('Ambiguous') and r.get('Source')=='Поток PCAP' for r in result):
         warnings['НЕТ ОДНОЗНАЧНО СОПОСТАВЛЕННЫХ СОЕДИНЕНИЙ: отсутствие кандидатов не означает исправность']=1
@@ -410,7 +532,7 @@ def run(capture,source,local_ip,process='',out=None,online=False,procmon_date=No
         rules.append('// '+r['Домен/IP']+' — '+r['Действие'])
         if r['Домен/IP'].endswith('/32'):rules.append(r['Домен/IP'])
     (out/'podkop-candidates.txt').write_text('\n'.join(rules)+'\n',encoding='utf-8-sig')
-    metadata={'version':'1.5','mode':mode,'capture':str(capture),'csv':str(source),'local_ip':local_ip,'process':process,'capture_start_utc':datetime.datetime.fromtimestamp(start,datetime.timezone.utc).isoformat(),'capture_end_utc':datetime.datetime.fromtimestamp(end,datetime.timezone.utc).isoformat(),'procmon_date':procmon_date,'utc_offset':utc_offset,'clock_shift':clock_shift,'tolerance':tolerance,'warnings':dict(warnings),'dns_failures':names.dns_failures,'dns_unanswered':names.dns_unanswered}
+    metadata={'version':'1.6','mode':mode,'capture':str(capture),'csv':str(source),'local_ip':local_ip,'process':process,'capture_start_utc':datetime.datetime.fromtimestamp(start,datetime.timezone.utc).isoformat(),'capture_end_utc':datetime.datetime.fromtimestamp(end,datetime.timezone.utc).isoformat(),'procmon_date':procmon_date,'utc_offset':utc_offset,'clock_shift':clock_shift,'tolerance':tolerance,'warnings':dict(warnings),'dns_failures':names.dns_failures,'dns_unanswered':names.dns_unanswered,'connections':result}
     (out/'session.json').write_text(json.dumps(metadata,ensure_ascii=False,indent=2),encoding='utf-8')
     render(out,result,metadata,num,date_info,netinfo,online,proxy_rows)
     return out,result
@@ -422,7 +544,7 @@ def render(out,rows,meta,num,date_info,netinfo,online,proxy_rows):
         return '<div class="scroll"><table><tr>'+''.join('<th>'+esc(str(h))+'</th>' for h in headers)+'</tr>'+''.join('<tr>'+''.join('<td>'+esc(str(c))+'</td>' for c in row)+'</tr>' for row in data)+'</table></div>'
     process=meta['process'] or 'все приложения'
     critical_keys=[k for k in ('ВРЕМЯ CSV И PCAP НЕ ПЕРЕСЕКАЕТСЯ: проверьте пару файлов, дату и часовой пояс','НЕТ ОДНОЗНАЧНО СОПОСТАВЛЕННЫХ СОЕДИНЕНИЙ: отсутствие кандидатов не означает исправность') if meta['warnings'].get(k)]
-    page='<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>NetScope 1.5 — диагностика сетевых подключений</title><style>body{font:15px system-ui;background:#f1f5f9;color:#193348;margin:28px}h1{font-size:30px;margin-bottom:6px}section{background:white;padding:18px;border-radius:12px;margin:18px 0}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;background:white}th,td{text-align:left;padding:10px;border-bottom:1px solid #dbe4eb;vertical-align:top}th{background:#17374d;color:white;white-space:nowrap}.warn{border-left:5px solid #e6a029}.summary{font-size:17px}.muted{color:#4b6072}details>summary{cursor:pointer;font-weight:600;padding:6px 0}pre{white-space:pre-wrap}</style><h1>NetScope 1.5 — диагностика сетевых подключений</h1>'
+    page='<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>GameNetCheck 1.6 — диагностика сетевых подключений</title><style>body{font:15px system-ui;background:#f1f5f9;color:#193348;margin:28px}h1{font-size:30px;margin-bottom:6px}section{background:white;padding:18px;border-radius:12px;margin:18px 0}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;background:white}th,td{text-align:left;padding:10px;border-bottom:1px solid #dbe4eb;vertical-align:top}th{background:#17374d;color:white;white-space:nowrap}.warn{border-left:5px solid #e6a029}.summary{font-size:17px}.muted{color:#4b6072}details>summary{cursor:pointer;font-weight:600;padding:6px 0}pre{white-space:pre-wrap}</style><h1>GameNetCheck 1.6 — диагностика сетевых подключений</h1>'
     page+='<p class="muted">Приложение: <b>'+esc(process)+'</b> · Интервал записи: '+esc(meta['capture_start_utc'])+' — '+esc(meta['capture_end_utc'])+' (UTC) · Режим: Wireshark + '+('Process Monitor' if meta['mode']=='procmon' else 'NetLimiter')+'</p>'
     page+='<section class="summary"><b>Краткий итог:</b> проанализировано записей — '+str(len(rows))+'; кандидатов для проверки через прокси — '+str(len(proxy_rows))+'.</section>'
     if critical_keys:
@@ -443,8 +565,24 @@ def render(out,rows,meta,num,date_info,netinfo,online,proxy_rows):
     page+='<details><summary>Все соединения</summary>'
     conn=[]
     for r in sorted(flow_rows,key=lambda x:(not x.get('NeedsAttention'),not x.get('Matched'),x.get('IP',''),str(x.get('Port','')))):
-        conn.append((r.get('Process','')+' / '+r.get('PID',''),r.get('Match',''),r.get('Protocol',''),(r.get('Domain') or r.get('IP',''))+(':'+str(r.get('Port','')) if r.get('Port') else ''),r.get('Finding',''),str(r.get('Sent',0))+'/'+str(r.get('Received',0)),str(r.get('MatchedPackets',0))+'/'+str(r.get('CapturePackets',0)),r.get('TimeUTC',''),r.get('Check','')))
-    page+=table(['Процесс / PID','Сопоставление','Протокол','Домен / IP:порт','Что обнаружено','Отпр./получ. пакетов','В окне / всего','Время (UTC)','Что проверить'],conn or [('Нет данных','','','','','','','','')])
+        udp=r.get('Protocol')=='UDP'
+        if udp:
+            ratio=r.get('UdpReplyRatio',0.0)
+            pct='' if ratio is None else str(round((ratio or 0.0)*100,1))+'%'
+            tail_packets=r.get('UdpTailPackets',0)
+            tail_sec=r.get('UdpTailSeconds',0)
+            repeats=r.get('UdpRepeatedAttempts',0)
+            rec=r.get('Recommendation','')
+            signs=[]
+            if bool(r.get('UdpNoReply')):signs.append('без ответа')
+            if bool(r.get('UdpAsymmetric')):signs.append('асимметрия')
+            if bool(r.get('UdpReplyStopped')):signs.append('ответы прекратились')
+            if bool(r.get('UdpSuspicious')):signs.append('подозрительно')
+            udp_info=' | '.join([pct,str(tail_packets),str(tail_sec)+'с',str(repeats),'; '.join(signs),rec])
+        else:
+            udp_info=''
+        conn.append((r.get('Process','')+' / '+r.get('PID',''),r.get('Match',''),r.get('Protocol',''),(r.get('Domain') or r.get('IP',''))+(':'+str(r.get('Port','')) if r.get('Port') else ''),r.get('Finding',''),str(r.get('Sent',0))+'/'+str(r.get('Received',0)),str(r.get('MatchedPackets',0))+'/'+str(r.get('CapturePackets',0)),r.get('TimeUTC',''),r.get('Check',''),udp_info))
+    page+=table(['Процесс / PID','Сопоставление','Протокол','Домен / IP:порт','Что обнаружено','Отпр./получ. пакетов','В окне / всего','Время (UTC)','Что проверить','UDP диагностика'],conn or [('Нет данных','','','','','','','','','')])
     page+='</details>'
 
     dns_events=[]

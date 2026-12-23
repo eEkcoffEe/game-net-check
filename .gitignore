@@ -22,4 +22,6 @@ session.json
 *.log
 
 # Tests
-/tests/
+/tests/*
+!/tests/verify_report.py
+!/tests/test_udp_regression.py
