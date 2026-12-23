@@ -10,23 +10,24 @@ Console.CancelKeyPress += (_, e) => { e.Cancel = true; session.Stop(); };
 
 session.EnableKernelProvider(KernelTraceEventParser.Keywords.NetworkTCPIP);
 using var source = session.Source;
-Action<long, string, string, int, string, int, int, int> emit = (time, tcpOrUdp, proc, pid, localIp, localPort, remotePort, bytesSent) => { };
-source.Kernel.TcpIpConnect += data => Emit("tcp", data.ProcessID, data.saddr.ToString(), data.sport, data.daddr.ToString(), data.dport, data.size, 0, data.TimeStampRelativeMSec);
-source.Kernel.TcpIpSend += data => Emit("tcp", data.ProcessID, data.saddr.ToString(), data.sport, data.daddr.ToString(), data.dport, data.size, 0, data.TimeStampRelativeMSec);
-source.Kernel.TcpIpRecv += data => Emit("tcp", data.ProcessID, data.daddr.ToString(), data.dport, data.saddr.ToString(), data.sport, data.size, 0, data.TimeStampRelativeMSec);
-source.Kernel.TcpIpDisconnect += data => Emit("tcp", data.ProcessID, data.saddr.ToString(), data.sport, data.daddr.ToString(), data.dport, data.size, 4, data.TimeStampRelativeMSec);
-source.Kernel.UdpIpSend += data => Emit("udp", data.ProcessID, data.saddr.ToString(), data.sport, data.daddr.ToString(), data.dport, data.size, 0, data.TimeStampRelativeMSec);
-source.Kernel.UdpIpRecv += data => Emit("udp", data.ProcessID, data.daddr.ToString(), data.dport, data.saddr.ToString(), data.sport, data.size, 0, data.TimeStampRelativeMSec);
+source.Kernel.TcpIpConnect += data => Emit("tcp", "connect", "outbound", data.ProcessID, data.saddr.ToString(), data.sport, data.daddr.ToString(), data.dport, data.size, 0, data.TimeStamp);
+source.Kernel.TcpIpSend += data => Emit("tcp", "tcp", "outbound", data.ProcessID, data.saddr.ToString(), data.sport, data.daddr.ToString(), data.dport, data.size, 0, data.TimeStamp);
+source.Kernel.TcpIpRecv += data => Emit("tcp", "tcp", "inbound", data.ProcessID, data.daddr.ToString(), data.dport, data.saddr.ToString(), data.sport, data.size, 0, data.TimeStamp);
+source.Kernel.TcpIpDisconnect += data => Emit("tcp", "disconnect", "outbound", data.ProcessID, data.saddr.ToString(), data.sport, data.daddr.ToString(), data.dport, data.size, 0, data.TimeStamp);
+source.Kernel.UdpIpSend += data => Emit("udp", "udp", "outbound", data.ProcessID, data.saddr.ToString(), data.sport, data.daddr.ToString(), data.dport, data.size, 0, data.TimeStamp);
+source.Kernel.UdpIpRecv += data => Emit("udp", "udp", "inbound", data.ProcessID, data.daddr.ToString(), data.dport, data.saddr.ToString(), data.sport, data.size, 0, data.TimeStamp);
 
 source.Process();
 
-static void Emit(string protocol, int pid, string localIp, int localPort, string remoteIp, int remotePort, int bytesSent, int flags, double relativeSeconds)
+static void Emit(string protocol, string eventType, string direction, int pid, string localIp, int localPort, string remoteIp, int remotePort, int bytesSent, int flags, DateTime timestamp)
 {
     var name = "";
     try { name = System.Diagnostics.Process.GetProcessById(pid).ProcessName + ".exe"; } catch { }
     var result = new
     {
         protocol = protocol == "tcp" ? 6 : 17,
+        event_type = eventType,
+        direction,
         pid,
         process = name,
         local_ip = localIp,
@@ -35,7 +36,7 @@ static void Emit(string protocol, int pid, string localIp, int localPort, string
         remote_port = remotePort,
         bytes = bytesSent,
         flags,
-        time = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0 + relativeSeconds / 1000.0
+        time = new DateTimeOffset(timestamp.ToUniversalTime()).ToUnixTimeMilliseconds() / 1000.0
     };
     Console.WriteLine(JsonSerializer.Serialize(result));
 }

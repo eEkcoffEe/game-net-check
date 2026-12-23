@@ -32,6 +32,13 @@ STATE = {"process": "", "pid": None, "local_ip": "", "interface": ""}
 STOP = threading.Event()
 THREADS = []
 ETW_PROCESS = None
+NPCAP_SNIFFER = None
+OWNERSHIP_TABLE = {}
+MONITORING_ACTIVE = False
+
+
+def ownership_key(proto, local_ip, local_port, remote_ip, remote_port):
+    return (int(proto), str(local_ip), int(local_port), str(remote_ip), int(remote_port))
 
 
 def local_ips():
@@ -87,6 +94,9 @@ def api_status():
 
 @APP.post("/api/start")
 async def api_start(payload: dict):
+    global MONITORING_ACTIVE
+    if MONITORING_ACTIVE or DIAG.running:
+        raise HTTPException(409, "Мониторинг уже запущен")
     process = (payload.get("process") or "").strip()
     pid = payload.get("pid")
     local_ip = (payload.get("local_ip") or "").strip()
@@ -97,7 +107,12 @@ async def api_start(payload: dict):
     if local_ip not in local_ips():
         raise HTTPException(400, "Локальный IP недоступен")
     STATE.update({"process": process, "pid": pid, "local_ip": local_ip})
+    resolved_pid = resolve_pid()
+    if resolved_pid is not None:
+        STATE["pid"] = resolved_pid
     STOP.clear()
+    OWNERSHIP_TABLE.clear()
+    MONITORING_ACTIVE = True
     DIAG.start()
     start_collectors()
     DIAG.log("monitor", f"Мониторинг {process or pid} на {local_ip}")
@@ -106,9 +121,11 @@ async def api_start(payload: dict):
 
 @APP.post("/api/stop")
 def api_stop():
+    global MONITORING_ACTIVE
     STOP.set()
     DIAG.stop()
     stop_collectors()
+    MONITORING_ACTIVE = False
     DIAG.log("monitor", "Мониторинг остановлен пользователем")
     return {"ok": True}
 
@@ -116,6 +133,20 @@ def api_stop():
 @APP.post("/api/clear")
 def api_clear():
     DIAG.clear()
+    return {"ok": True}
+
+
+@APP.post("/api/shutdown")
+def api_shutdown():
+    STOP.set()
+    stop_collectors()
+    DIAG.stop()
+
+    def exit_later():
+        time.sleep(0.5)
+        os._exit(0)
+
+    threading.Thread(target=exit_later, daemon=True).start()
     return {"ok": True}
 
 
@@ -228,19 +259,48 @@ def start_etw():
 
 
 def handle_etw(event):
+    """ETW only establishes packet ownership; it never feeds diagnostics directly."""
     COLLECTOR_STATUS["etw"]["events"] += 1
     pid = int(event.get("pid") or 0)
-    process = event.get("process") or STATE["process"]
-    if STATE["pid"] and pid != int(STATE["pid"]):
+    process = event.get("process") or ""
+    if not pid:
         return
     proto = int(event.get("protocol") or (6 if event.get("tcp") else 17))
-    local_ip = event.get("local_ip") or ""
-    if STATE["local_ip"] and local_ip not in ("", STATE["local_ip"]):
+    local_ip = str(event.get("local_ip") or "")
+    if STATE["local_ip"] and local_ip and local_ip != STATE["local_ip"]:
         return
-    DIAG.packet(process, pid, proto, local_ip or STATE["local_ip"],
-                event.get("local_port", 0), event.get("remote_ip", ""), event.get("remote_port", 0),
-                True, int(event.get("bytes") or 0), int(event.get("flags") or 0),
-                float(event.get("time") or time.time()))
+    direction = event.get("direction") or "outbound"
+    local_port = int(event.get("local_port") or 0)
+    remote_ip = str(event.get("remote_ip") or "")
+    remote_port = int(event.get("remote_port") or 0)
+    if direction == "inbound":
+        # Recv events are normalized to local endpoint by the collector.
+        pass
+    key = ownership_key(proto, local_ip or STATE["local_ip"], local_port, remote_ip, remote_port)
+    timestamp = float(event.get("time") or time.time())
+    OWNERSHIP_TABLE[key] = {"pid": pid, "process": process, "timestamp": timestamp}
+
+
+def handle_npcap_packet(local_ip, proto, local_port, remote_ip, remote_port, outgoing, size, flags=0, ts=None):
+    """Apply Npcap packet only when ETW confirms an owner."""
+    now = time.time()
+    for table_key, owner in list(OWNERSHIP_TABLE.items()):
+        owner_time = float(owner["timestamp"])
+        if owner_time > 1000000 and now - owner_time > 30:
+            del OWNERSHIP_TABLE[table_key]
+    key = ownership_key(proto, local_ip, local_port, remote_ip, remote_port)
+    owner = OWNERSHIP_TABLE.get(key)
+    if not owner:
+        COLLECTOR_STATUS["npcap"]["lost"] += 1
+        return False
+    pid = int(owner["pid"])
+    selected_pid = STATE["pid"]
+    if selected_pid is not None and pid != int(selected_pid):
+        return False
+    COLLECTOR_STATUS["npcap"]["packets"] += 1
+    DIAG.packet(owner["process"] or STATE["process"], pid, proto, local_ip, local_port,
+                remote_ip, remote_port, outgoing, size, flags, ts or time.time())
+    return True
 
 
 def start_npcap():
@@ -255,8 +315,11 @@ def start_npcap():
         DIAG.log("collector_error", "Npcap недоступен", {"error": str(exc)})
         return
     def run():
+        global NPCAP_SNIFFER
         try:
             from scapy.all import IP, TCP, UDP, AsyncSniffer
+            from scapy.all import conf
+            iface = conf.route.route(STATE["local_ip"])[0]
             COLLECTOR_STATUS["npcap"]["state"] = "работает"
             COLLECTOR_STATUS["npcap"]["detail"] = "Npcap-захват получен"
             def packet(packet):
@@ -284,17 +347,11 @@ def start_npcap():
                     outgoing, local_port, remote_ip, remote_port = False, dport, ip.src, sport
                 else:
                     return
-                pid = resolve_pid()
-                process = STATE["process"]
-                if not pid:
-                    pid, process = process_for_tuple(local_ip, local_port, proto)
-                if not pid:
-                    COLLECTOR_STATUS["npcap"]["lost"] += 1
-                    return
-                COLLECTOR_STATUS["npcap"]["packets"] += 1
-                DIAG.packet(process or STATE["process"], pid, proto, local_ip, local_port,
-                            remote_ip, remote_port, outgoing, payload or len(bytes(packet)), flags)
-            AsyncSniffer(filter=f"host {STATE['local_ip']}", prn=packet, store=False).start()
+                handle_npcap_packet(local_ip, proto, local_port, remote_ip, remote_port, outgoing,
+                                    payload or len(bytes(packet)), flags)
+            NPCAP_SNIFFER = AsyncSniffer(iface=iface, filter=f"host {STATE['local_ip']}",
+                                         prn=packet, store=False)
+            NPCAP_SNIFFER.start()
         except Exception as exc:
             COLLECTOR_STATUS["npcap"]["state"] = "ошибка"
             COLLECTOR_STATUS["npcap"]["detail"] = str(exc)
@@ -305,10 +362,25 @@ def start_npcap():
 
 
 def stop_collectors():
-    global ETW_PROCESS
+    global ETW_PROCESS, NPCAP_SNIFFER, THREADS
+    if NPCAP_SNIFFER is not None:
+        try:
+            NPCAP_SNIFFER.stop()
+        except Exception:
+            pass
+    NPCAP_SNIFFER = None
     if ETW_PROCESS and ETW_PROCESS.poll() is None:
         ETW_PROCESS.terminate()
+        try:
+            ETW_PROCESS.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            ETW_PROCESS.kill()
+            ETW_PROCESS.wait(timeout=3)
     ETW_PROCESS = None
+    for thread in THREADS:
+        if thread is not threading.current_thread():
+            thread.join(timeout=2)
+    THREADS = []
     COLLECTOR_STATUS["etw"]["state"] = "остановлен"
     COLLECTOR_STATUS["npcap"]["state"] = "остановлен"
 

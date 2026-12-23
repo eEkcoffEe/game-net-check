@@ -33,17 +33,31 @@ if errorlevel 1 (
   exit /b 1
 )
 
-if not exist "%SystemRoot%\System32\Npcap\NPF.sys" (
-  echo [GameNetCheck] Npcap не найден.
-  echo Установите Npcap с поддержкой WinPcap API/Npcap in WinPcap API-compatible Mode:
+sc query npcap >nul 2>&1
+if errorlevel 1 sc query npf >nul 2>&1
+if errorlevel 1 (
+  echo [GameNetCheck] Npcap не найден или служба захвата недоступна.
+  echo Установите Npcap с режимом совместимости WinPcap и включите службу Npcap:
   echo https://npcap.com/
   pause
   exit /b 1
 )
 
-start "" /b %PYTHON% "%~dp0scripts\GameNetCheck.py"
+if not exist "%~dp0collectors\EtwCollector.exe" if not exist "%~dp0collectors\bin\Release\net8.0\EtwCollector.exe" (
+  echo [GameNetCheck] ETW-сборщик недоступен.
+  echo Соберите collectors\EtwCollector.csproj через dotnet build -c Release.
+  pause
+  exit /b 1
+)
+
+start "GameNetCheck Server" /b %PYTHON% "%~dp0scripts\GameNetCheck.py"
 timeout /t 2 /nobreak >nul
 start "" "http://127.0.0.1:8765/"
 
 echo GameNetCheck работает на http://127.0.0.1:8765/
+echo Закройте это окно для остановки приложения.
 pause
+curl.exe -s -X POST "http://127.0.0.1:8765/api/shutdown" >nul 2>&1
+timeout /t 2 /nobreak >nul
+taskkill /FI "WINDOWTITLE eq GameNetCheck Server*" /T /F >nul 2>&1
+exit /b 0

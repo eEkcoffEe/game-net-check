@@ -30,6 +30,7 @@ class LiveDiagnostics:
     def __init__(self):
         self.connections = {}
         self.history = []
+        self.anomaly_history = []
         self.candidates = {}
         self.events = []
         self.started_at = None
@@ -96,15 +97,61 @@ class LiveDiagnostics:
         c["recv_bytes"] = sum(p[2] for p in packets if not p[1])
         c["reply_ratio"] = round((m["Received"] / m["Sent"]) if m["Sent"] else 0.0, 3)
         c["needs_attention"] = bool(m["NeedsAttention"])
+        c["udp_suspicious"] = bool(m["UdpSuspicious"])
+        c["udp_asymmetric"] = bool(m["UdpAsymmetric"])
+        c["udp_reply_stopped"] = bool(m["UdpReplyStopped"])
+        c["udp_tail_packets"] = int(m["UdpTailPackets"])
+        c["udp_tail_seconds"] = float(m["UdpTailSeconds"])
         strong_udp = (
             proto == 17 and m["UdpReplyStopped"]
             and m["UdpTailPackets"] >= UDP_STRONG_TAIL_PACKETS
             and m["UdpTailSeconds"] >= UDP_STRONG_TAIL_SECONDS
         )
-        c["candidate"] = bool(m["ProxyIssue"]) or strong_udp
+        c["candidate"] = bool(strong_udp or (m["ProxyIssue"] and proto == 6))
+        if c["udp_suspicious"] or c["udp_asymmetric"] or c["udp_reply_stopped"] or strong_udp:
+            self.record_anomaly(c)
         if c["candidate"]:
             c["recommendation"] = "Сравнить подключение напрямую и через прокси"
             self.add_candidate(c)
+        else:
+            c["recommendation"] = ""
+        self.recalculate_udp_repeated()
+
+    def record_anomaly(self, c):
+        kinds = []
+        if c.get("udp_suspicious"): kinds.append("UdpSuspicious")
+        if c.get("udp_asymmetric"): kinds.append("UdpAsymmetric")
+        if c.get("udp_reply_stopped"): kinds.append("UdpReplyStopped")
+        ident = (c["process"], c["pid"], c["protocol"], c["remote_ip"], c["remote_port"], tuple(kinds))
+        if any(x.get("_ident") == ident and abs(x["time"] - time.time()) < 2 for x in self.anomaly_history):
+            return
+        item = {"time": time.time(), "process": c["process"], "pid": c["pid"], "remote_ip": c["remote_ip"],
+                "remote_port": c["remote_port"], "kinds": kinds, "finding": c["finding"], "_ident": ident}
+        self.anomaly_history.append(item)
+        if len(self.anomaly_history) > 500:
+            del self.anomaly_history[:100]
+
+    def recalculate_udp_repeated(self):
+        udp = [c for c in self.connections.values() if c["protocol"] == "UDP" and c.get("udp_suspicious")]
+        groups = {}
+        for c in udp:
+            ident = (c["process"].lower(), c["remote_ip"], str(c["remote_port"]))
+            groups.setdefault(ident, []).append(c)
+        repeated_keys = set()
+        for ident, conns in groups.items():
+            if len({str(c["local_port"]) for c in conns}) >= UDP_MIN_REPEAT_ATTEMPTS:
+                repeated_keys.update(c["key"] for c in conns)
+        for c in udp:
+            if c["key"] in repeated_keys:
+                c["candidate"] = True
+                c["recommendation"] = "Сравнить подключение напрямую и через прокси"
+                c["finding"] = c["finding"] + ("; " if c["finding"] else "") + "Повторные подозрительные UDP-подключения"
+                self.add_candidate(c)
+
+        for ident, candidate in list(self.candidates.items()):
+            keys = set(candidate["connections"])
+            if not any(c["key"] in keys and c.get("candidate") for c in self.connections.values()):
+                del self.candidates[ident]
 
     def add_candidate(self, c):
         if fake_ip(c["remote_ip"]) or ipaddress.ip_address(c["remote_ip"]).is_private:
@@ -130,6 +177,7 @@ class LiveDiagnostics:
             "connections": conns,
             "events": list(reversed(self.events[-200:])),
             "candidates": list(self.candidates.values()),
+            "anomaly_history": [ {k:v for k,v in x.items() if k != "_ident"} for x in self.anomaly_history ],
             "stats": {
                 "total": len(conns), "tcp": tcp, "udp": udp,
                 "problems": sum(c["needs_attention"] for c in conns),

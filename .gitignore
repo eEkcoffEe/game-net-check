@@ -25,3 +25,5 @@ session.json
 /tests/*
 !/tests/verify_report.py
 !/tests/test_udp_regression.py
+!/tests/test_live_diagnostics.py
+!/tests/test_live_collection.py
