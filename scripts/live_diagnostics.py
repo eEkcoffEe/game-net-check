@@ -97,10 +97,12 @@ class LiveDiagnostics:
             c["recv_packets"] += 1
             c["recv_bytes"] += size
             c["last_reply"] = ts
-        self.recalculate(key)
+        self.recalculate(key, now=ts)
 
-    def recalculate(self, key):
+    def recalculate(self, key, now=None):
         c = self.connections[key]
+        if now is None:
+            now = time.time()
         proto = 6 if c["protocol"] == "TCP" else 17
         packets = c["packets"]
         m = paired.metrics(proto, packets)
@@ -126,8 +128,8 @@ class LiveDiagnostics:
             syn_packets = [p for p in packets if p[1] and bool(p[3] & 2) and not bool(p[3] & 16)]
             synack_or_rst = any((not p[1]) and (bool(p[3] & 2) and bool(p[3] & 16) or bool(p[3] & 4)) for p in packets)
             first_syn = min((p[0] for p in syn_packets), default=None)
-            last_ts = max((p[0] for p in packets), default=time.time())
-            elapsed = (last_ts - first_syn) if first_syn is not None else 0
+            # now used
+            elapsed = (now - first_syn) if first_syn is not None else 0
             tcp_candidate = (len(syn_packets) >= TCP_MIN_SYN and first_syn is not None and elapsed >= TCP_SYN_WAIT and not synack_or_rst)
         else:
             tcp_candidate = False
@@ -151,7 +153,7 @@ class LiveDiagnostics:
 
     def tick(self):
         for key in list(self.connections):
-            self.recalculate(key)
+            self.recalculate(key, now=time.time())
         return self.snapshot()
 
     def recalculate_all(self):
