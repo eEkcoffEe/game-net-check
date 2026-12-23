@@ -578,7 +578,25 @@ def render(out,rows,meta,num,date_info,netinfo,online,proxy_rows):
             if bool(r.get('UdpAsymmetric')):signs.append('асимметрия')
             if bool(r.get('UdpReplyStopped')):signs.append('ответы прекратились')
             if bool(r.get('UdpSuspicious')):signs.append('подозрительно')
-            udp_info=' | '.join([pct,str(tail_packets),str(tail_sec)+'с',str(repeats),'; '.join(signs),rec])
+            parts=[]
+            if ratio is not None:
+                parts.append('Соотношение RX/TX: '+str(round((ratio or 0.0)*100,1)).replace('.',',')+'%;')
+            if no_reply if False else True:
+                pass
+            if tail_packets:
+                if no_reply:
+                    parts.append('Исходящих пакетов без ответа: '+str(tail_packets)+';')
+                else:
+                    parts.append('Исходящих пакетов после последнего ответа: '+str(tail_packets)+';')
+            if tail_sec:
+                parts.append('Продолжительность отправки: '+str(tail_sec).replace('.',',')+' с;')
+            if repeats:
+                parts.append('Подозрительных подключений: '+str(repeats)+';')
+            if signs:
+                parts.append('Признаки: '+', '.join(signs)+';')
+            if rec:
+                parts.append('Рекомендация: '+rec+';')
+            udp_info=' '.join(parts)
         else:
             udp_info=''
         conn.append((r.get('Process','')+' / '+r.get('PID',''),r.get('Match',''),r.get('Protocol',''),(r.get('Domain') or r.get('IP',''))+(':'+str(r.get('Port','')) if r.get('Port') else ''),r.get('Finding',''),str(r.get('Sent',0))+'/'+str(r.get('Received',0)),str(r.get('MatchedPackets',0))+'/'+str(r.get('CapturePackets',0)),r.get('TimeUTC',''),r.get('Check',''),udp_info))
