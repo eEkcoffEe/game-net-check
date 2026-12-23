@@ -221,6 +221,10 @@ class LiveDiagnostics:
         elif len(domains) > 1:
             c["domain"] = ""
             c["domain_source"] = "DNS (ambiguous)"
+        else:
+            if str(c.get("domain_source", "")).startswith("DNS"):
+                c["domain"] = ""
+                c["domain_source"] = ""
 
     def observe_dns(self, domain, ip, ttl=300, now=None):
         now = now or time.time()
@@ -233,17 +237,11 @@ class LiveDiagnostics:
                 del entry[d]
         ttl_val = 300 if ttl is None else int(ttl)
         entry[domain] = now + (ttl_val if ttl_val > 0 else 0)
-        domains = [d for d, exp in entry.items() if exp > now]
-        chosen = domains[0] if len(domains) == 1 else ""
-        source = "DNS" if chosen else ""
         for c in self.connections.values():
             if c["remote_ip"] == ip:
-                if chosen:
-                    c["domain"] = chosen
-                    c["domain_source"] = source
-                elif len(domains) > 1:
-                    c["domain"] = ""
-                    c["domain_source"] = "DNS (ambiguous)"
+                self.apply_dns_cache(c, now)
+        domains = [d for d, exp in entry.items() if exp > now]
+        chosen = domains[0] if len(domains) == 1 else ""
         return chosen
 
     def snapshot(self):
