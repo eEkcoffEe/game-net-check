@@ -353,6 +353,15 @@ def start_npcap():
                     udp = packet[UDP]
                     proto, sport, dport = 17, udp.sport, udp.dport
                     payload = len(bytes(udp.payload))
+                    try:
+                        from scapy.all import DNS, DNSRR
+                        if DNS in packet and getattr(packet[DNS], "qr", 0) == 1:
+                            for i in range(getattr(packet[DNS], "ancount", 0)):
+                                rr = packet[DNS].an[i]
+                                if getattr(rr, "type", None) == 1:
+                                    DIAG.observe_dns(str(rr.rrname).rstrip("."), str(rr.rdata), getattr(rr, "ttl", 300), time.time())
+                    except Exception:
+                        pass
                     flags = 0
                 else:
                     return

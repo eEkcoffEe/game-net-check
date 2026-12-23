@@ -44,6 +44,7 @@ class LiveDiagnostics:
         self.anomaly_history = []
         self.candidates = {}
         self.events = []
+        self.dns_cache = {}
         self.started_at = None
         self.running = False
 
@@ -205,6 +206,26 @@ class LiveDiagnostics:
             self.log("candidate", "Добавлен кандидат для проверки прокси", {"value": ident})
         elif c["key"] not in self.candidates[ident]["connections"]:
             self.candidates[ident]["connections"].append(c["key"])
+
+    def observe_dns(self, domain, ip, ttl=300, now=None):
+        now = now or time.time()
+        entry = self.dns_cache.setdefault(ip, {})
+        for d in list(entry):
+            if entry[d] <= now:
+                del entry[d]
+        entry[domain] = now + max(1, int(ttl or 300))
+        domains = [d for d, exp in entry.items() if exp > now]
+        chosen = domains[0] if len(domains) == 1 else ""
+        source = "DNS" if chosen else ""
+        for c in self.connections.values():
+            if c["remote_ip"] == ip:
+                if chosen:
+                    c["domain"] = chosen
+                    c["domain_source"] = source
+                elif len(domains) > 1:
+                    c["domain"] = ""
+                    c["domain_source"] = "DNS (ambiguous)"
+        return chosen
 
     def snapshot(self):
         now = time.time()
