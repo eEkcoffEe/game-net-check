@@ -356,17 +356,42 @@ def start_npcap():
                     flags = 0
                     try:
                         from scapy.all import DNS
+                        def dn(x):
+                            if isinstance(x, bytes):
+                                x = x.decode("utf-8", "ignore")
+                            return str(x).rstrip(".").lower()
                         if DNS in packet and getattr(packet[DNS], "qr", 0) == 1:
                             qname = ""
                             if getattr(packet[DNS], "qd", None) is not None:
-                                qname = str(packet[DNS].qd.qname).rstrip(".").lower()
+                                qname = dn(packet[DNS].qd.qname)
                             answers = [packet[DNS].an[i] for i in range(getattr(packet[DNS], "ancount", 0))]
-                            ttls = [getattr(rr, "ttl", 300) for rr in answers] or [300]
-                            min_ttl = min(ttls) if ttls else 300
+                            cname = {}
+                            arec = {}
                             for rr in answers:
-                                if getattr(rr, "type", None) == 1:
-                                    domain = qname if qname else str(rr.rrname).rstrip(".").lower()
-                                    DIAG.observe_dns(domain, str(rr.rdata), min_ttl, time.time())
+                                name = dn(rr.rrname)
+                                if getattr(rr, "type", None) == 5:
+                                    cname[name] = (dn(rr.rdata), getattr(rr, "ttl", 300))
+                                elif getattr(rr, "type", None) == 1:
+                                    arec.setdefault(name, []).append((str(rr.rdata), getattr(rr, "ttl", 300)))
+                            if qname:
+                                chain = [qname]
+                                seen = {qname}
+                                cur = qname
+                                while cur in cname and cname[cur][0] not in seen:
+                                    cur = cname[cur][0]
+                                    chain.append(cur)
+                                    seen.add(cur)
+                                ttl = min([cname[n][1] for n in chain[:-1]] + [t for _, t in [x for x in []]], default=300)
+                                # gather ttl from cname records in chain plus final A
+                                ttls = [cname[n][1] for n in chain[:-1] if n in cname]
+                                final_name = chain[-1]
+                                for ip, a_ttl in arec.get(final_name, []):
+                                    all_ttl = ttls + [a_ttl]
+                                    DIAG.observe_dns(qname, ip, min(all_ttl) if all_ttl else 300, time.time())
+                            else:
+                                for rr in answers:
+                                    if getattr(rr, "type", None) == 1:
+                                        DIAG.observe_dns(dn(rr.rrname), str(rr.rdata), getattr(rr, "ttl", 300), time.time())
                     except Exception:
                         pass
                 else:
