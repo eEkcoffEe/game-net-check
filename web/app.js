@@ -1,36 +1,180 @@
-let snapshot={connections:[],candidates:[],events:[],stats:{},collectors:{}};
-const $=s=>document.querySelector(s);
-async function api(path,options){const r=await fetch(path,options);if(!r.ok)throw new Error(await r.text());return r.headers.get('content-type')?.includes('json')?r.json():r.text()}
-async function init(){
- const ps=await api('/api/processes'); ps.forEach(p=>{$('#process').add(new Option(p.name+' ('+p.pid+')',p.name))});
- const ips=await api('/api/local-ips'); ips.ips.forEach(ip=>$('#ip').add(new Option(ip,ip)));
- render();
+let snapshot = { connections: [], candidates: [], events: [], stats: {}, collectors: {} };
+
+const $ = (selector) => document.querySelector(selector);
+
+async function api(path, options) {
+    const response = await fetch(path, options);
+    if (!response.ok) {
+        const text = await response.text();
+        throw new Error(`${response.status} ${response.statusText}${text ? `: ${text}` : ""}`);
+    }
+    return response.headers.get("content-type")?.includes("json")
+        ? response.json()
+        : response.text();
 }
-function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-function fmt(v){const d=new Date((v||0)*1000);return v?d.toLocaleTimeString():''}
-function render(){
- const s=snapshot.stats||{};['total','tcp','udp','problems','proxy'].forEach(k=>$('#'+k).textContent=s[k]||0);
- const q=$('#search').value.toLowerCase(),f=$('#filter').value;
- const rows=(snapshot.connections||[]).filter(c=>{
-  if(f==='problem'&&!c.needs_attention)return false;if(f==='proxy'&&!c.candidate)return false;
-  if(f==='tcp'&&c.protocol!=='TCP')return false;if(f==='udp'&&c.protocol!=='UDP')return false;
-  return !q||(c.remote_ip||'').includes(q)||(c.domain||'').toLowerCase().includes(q)
- });
- $('#rows').innerHTML=rows.map(c=>`<tr class="${c.needs_attention?'problem':''}"><td>${esc(c.process)}</td><td>${esc(c.pid)}</td><td>${esc(c.protocol)}</td><td>${esc(c.domain||'—')}<br><small>${esc(c.domain_source||'')}</small></td><td>${esc(c.remote_ip)}</td><td>${esc(c.remote_port)}</td><td>${esc(c.local_port)}</td><td>${esc(c.sent_packets)}</td><td>${esc(c.recv_packets)}</td><td>${Math.round((c.reply_ratio||0)*100)}</td><td>${esc(c.sent_bytes)} / ${esc(c.recv_bytes)}</td><td>${fmt(c.last_reply)}</td><td>${esc(c.status)}</td><td>${esc(c.finding)}</td><td>${esc(c.recommendation)}</td></tr>`).join('');
- $('#candidates').innerHTML=(snapshot.candidates||[]).map(c=>`<div><b>${esc(c.value)}</b> — ${esc(c.reason)}<br><small>${esc(c.recommendation)} · соединений: ${(c.connections||[]).length}</small></div>`).join('')||'Нет кандидатов';
- $('#events').innerHTML=(snapshot.events||[]).map(e=>`<div class="event">${fmt(e.time)} [${esc(e.kind)}] ${esc(e.message)}</div>`).join('');
- const coll=snapshot.collectors||{}; const dur=snapshot.duration||0;
- $('#status').textContent=`ETW: ${coll.etw?.state||'—'} · Npcap: ${coll.npcap?.state||'—'} · ${String(Math.floor(dur/60)).padStart(2,'0')}:${String(dur%60).padStart(2,'0')}`;
+
+function showLoadError(message) {
+    const element = $("#load-error");
+    if (element) {
+        element.textContent = `Ошибка загрузки данных: ${message}`;
+    }
 }
-async function refresh(){try{snapshot=await api('/api/status');render()}catch(e){$('#status').textContent='Сервер недоступен'}}
-$('#start').onclick=async()=>{let process=$('#process').value,manual=$('#manual').value.trim();let pid=null;if(/^\\d+$/.test(manual))pid=Number(manual);else if(manual)process=manual;try{await api('/api/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({process,pid,local_ip:$('#ip').value})});await refresh()}catch(e){alert(e.message)}};
-$('#stop').onclick=()=>api('/api/stop',{method:'POST'}).then(refresh);
-$('#clear').onclick=()=>api('/api/clear',{method:'POST'}).then(refresh);
-$('#theme').onclick=()=>document.body.classList.toggle('dark');
-$('#filter').onchange=render;$('#search').oninput=render;
-function candidateValues(){return (snapshot.candidates||[]).map(c=>c.value)}
-async function copy(text){await navigator.clipboard.writeText(text)}
-$('#copyIP').onclick=()=>copy(candidateValues().filter(v=>/^\\d+\\.\\d+\\.\\d+\\.\\d+(\\/32)?$/.test(v)).join('\\n'));
-$('#copyDomains').onclick=()=>copy(candidateValues().filter(v=>!/^\\d+\\.\\d+/.test(v)).join('\\n'));
-$('#download').onclick=()=>location.href='/api/candidates/podkop';
-init();setInterval(refresh,1000);
+
+function clearLoadError() {
+    const element = $("#load-error");
+    if (element) {
+        element.textContent = "";
+    }
+}
+
+async function loadProcesses() {
+    const processes = await api("/api/processes");
+    const select = $("#process");
+    select.replaceChildren(new Option("Выберите процесс", ""));
+    processes.forEach((process) => {
+        select.add(new Option(`${process.name} (${process.pid})`, process.name));
+    });
+}
+
+async function loadLocalIps() {
+    const result = await api("/api/local-ips");
+    const select = $("#ip");
+    select.replaceChildren();
+    (result.ips || []).forEach((ip) => select.add(new Option(ip, ip)));
+}
+
+async function refresh() {
+    try {
+        snapshot = await api("/api/status");
+        clearLoadError();
+        render();
+    } catch (error) {
+        showLoadError(`GET /api/status: ${error.message}`);
+    }
+}
+
+async function init() {
+    const results = await Promise.allSettled([loadProcesses(), loadLocalIps(), refresh()]);
+    results.forEach((result, index) => {
+        if (result.status === "fulfilled") {
+            return;
+        }
+        const paths = ["GET /api/processes", "GET /api/local-ips", "GET /api/status"];
+        showLoadError(`${paths[index]}: ${result.reason.message}`);
+    });
+}
+
+function esc(value) {
+    return String(value ?? "").replace(/[&<>"']/g, (character) => ({
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "'": "&#39;",
+    })[character]);
+}
+
+function fmt(value) {
+    const date = new Date((value || 0) * 1000);
+    return value ? date.toLocaleTimeString() : "";
+}
+
+function render() {
+    const stats = snapshot.stats || {};
+    ["total", "tcp", "udp", "problems", "proxy"].forEach((key) => {
+        $("#" + key).textContent = stats[key] || 0;
+    });
+
+    const query = ($("#search").value || "").toLowerCase();
+    const filter = $("#filter").value;
+    const rows = (snapshot.connections || []).filter((connection) => {
+        if (filter === "problem" && !connection.needs_attention) return false;
+        if (filter === "proxy" && !connection.candidate) return false;
+        if (filter === "tcp" && connection.protocol !== "TCP") return false;
+        if (filter === "udp" && connection.protocol !== "UDP") return false;
+        return !query ||
+            (connection.remote_ip || "").includes(query) ||
+            (connection.domain || "").toLowerCase().includes(query);
+    });
+
+    $("#rows").innerHTML = rows.map((connection) => `
+        <tr class="${connection.needs_attention ? "problem" : ""}">
+            <td>${esc(connection.process)}</td><td>${esc(connection.pid)}</td><td>${esc(connection.protocol)}</td>
+            <td>${esc(connection.domain || "—")}<br><small>${esc(connection.domain_source || "")}</small></td>
+            <td>${esc(connection.remote_ip)}</td><td>${esc(connection.remote_port)}</td><td>${esc(connection.local_port)}</td>
+            <td>${esc(connection.sent_packets)}</td><td>${esc(connection.recv_packets)}</td>
+            <td>${Math.round((connection.reply_ratio || 0) * 100)}</td>
+            <td>${esc(connection.sent_bytes)} / ${esc(connection.recv_bytes)}</td><td>${fmt(connection.last_reply)}</td>
+            <td>${esc(connection.status)}</td><td>${esc(connection.finding)}</td><td>${esc(connection.recommendation)}</td>
+        </tr>`).join("");
+
+    $("#candidates").innerHTML = (snapshot.candidates || []).map((candidate) =>
+        `<div><b>${esc(candidate.value)}</b> — ${esc(candidate.reason)}<br><small>${esc(candidate.recommendation)} · соединений: ${(candidate.connections || []).length}</small></div>`
+    ).join("") || "Нет кандидатов";
+
+    $("#events").innerHTML = (snapshot.events || []).map((event) =>
+        `<div class="event">${fmt(event.time)} [${esc(event.kind)}] ${esc(event.message)}</div>`
+    ).join("");
+
+    const collectors = snapshot.collectors || {};
+    const duration = snapshot.duration || 0;
+    $("#status").textContent =
+        `ETW: ${collectors.etw?.state || "—"} · Npcap: ${collectors.npcap?.state || "—"} · ` +
+        `${String(Math.floor(duration / 60)).padStart(2, "0")}:${String(duration % 60).padStart(2, "0")}`;
+}
+
+function bindEvents() {
+    $("#start").onclick = async () => {
+        let process = $("#process").value;
+        const manual = $("#manual").value.trim();
+        let pid = null;
+        if (/^\d+$/.test(manual)) {
+            pid = Number(manual);
+        } else if (manual) {
+            process = manual;
+        }
+        try {
+            await api("/api/start", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ process, pid, local_ip: $("#ip").value }),
+            });
+            await refresh();
+        } catch (error) {
+            showLoadError(error.message);
+        }
+    };
+    $("#stop").onclick = () => api("/api/stop", { method: "POST" }).then(refresh).catch((error) => showLoadError(error.message));
+    $("#clear").onclick = () => api("/api/clear", { method: "POST" }).then(refresh).catch((error) => showLoadError(error.message));
+    $("#theme").onclick = () => document.body.classList.toggle("dark");
+    $("#filter").onchange = render;
+    $("#search").oninput = render;
+
+    function candidateValues() {
+        return (snapshot.candidates || []).map((candidate) => candidate.value);
+    }
+
+    async function copy(text) {
+        await navigator.clipboard.writeText(text);
+    }
+
+    $("#copyIP").onclick = () => copy(candidateValues()
+        .filter((value) => /^\d+\.\d+\.\d+\.\d+(\/32)?$/.test(value))
+        .join("\n"));
+    $("#copyDomains").onclick = () => copy(candidateValues()
+        .filter((value) => !/^\d+\.\d+/.test(value))
+        .join("\n"));
+    $("#download").onclick = () => { location.href = "/api/candidates/podkop"; };
+}
+
+function boot() {
+    bindEvents();
+    init();
+    window.setInterval(refresh, 1000);
+}
+
+if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", boot);
+} else {
+    boot();
+}
