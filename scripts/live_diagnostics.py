@@ -98,6 +98,9 @@ class LiveDiagnostics:
             c["recv_packets"] += 1
             c["recv_bytes"] += size
             c["last_reply"] = ts
+        if tls_sni:
+            c["domain"] = tls_sni
+            c["domain_source"] = "TLS SNI"
         self.recalculate(key, now=ts)
 
     def recalculate(self, key, now=None):

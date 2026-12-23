@@ -25,6 +25,10 @@ try:
     from names import clienthello_names
 except Exception:
     clienthello_names = None
+try:
+    from names import clienthello_names
+except Exception:
+    clienthello_names = None
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -301,7 +305,7 @@ def handle_etw(event):
     OWNERSHIP_TABLE[key] = {"pid": pid, "process": process, "timestamp": timestamp}
 
 
-def handle_npcap_packet(local_ip, proto, local_port, remote_ip, remote_port, outgoing, size, flags=0, ts=None):
+def handle_npcap_packet(local_ip, proto, local_port, remote_ip, remote_port, outgoing, size, flags=0, ts=None, tcp_payload=None):
     """Apply Npcap packet only when ETW confirms an owner."""
     now = time.time()
     for table_key, owner in list(OWNERSHIP_TABLE.items()):
@@ -318,8 +322,16 @@ def handle_npcap_packet(local_ip, proto, local_port, remote_ip, remote_port, out
     if selected_pid is not None and pid != int(selected_pid):
         return False
     COLLECTOR_STATUS["npcap"]["packets"] += 1
+    tls_sni = None
+    if proto == 6 and outgoing and tcp_payload and clienthello_names is not None:
+        try:
+            names = clienthello_names(tcp_payload)
+            if names:
+                tls_sni = names[0]
+        except Exception:
+            tls_sni = None
     DIAG.packet(owner["process"] or STATE["process"], pid, proto, local_ip, local_port,
-                remote_ip, remote_port, outgoing, size, flags, ts or time.time())
+                remote_ip, remote_port, outgoing, size, flags, ts or time.time(), tls_sni=tls_sni)
     return True
 
 
@@ -364,17 +376,40 @@ def start_npcap():
                     flags = 0
                     try:
                         from scapy.all import DNS
+                        def dn(x):
+                            if isinstance(x, bytes):
+                                x = x.decode("utf-8", "ignore")
+                            return str(x).rstrip(".").lower()
                         if DNS in packet and getattr(packet[DNS], "qr", 0) == 1:
                             qname = ""
                             if getattr(packet[DNS], "qd", None) is not None:
-                                qname = str(packet[DNS].qd.qname).rstrip(".").lower()
+                                qname = dn(packet[DNS].qd.qname)
                             answers = [packet[DNS].an[i] for i in range(getattr(packet[DNS], "ancount", 0))]
-                            ttls = [getattr(rr, "ttl", 300) for rr in answers] or [300]
-                            min_ttl = min(ttls) if ttls else 300
+                            cname = {}
+                            arec = {}
                             for rr in answers:
-                                if getattr(rr, "type", None) == 1:
-                                    domain = qname if qname else str(rr.rrname).rstrip(".").lower()
-                                    DIAG.observe_dns(domain, str(rr.rdata), min_ttl, time.time())
+                                name = dn(rr.rrname)
+                                if getattr(rr, "type", None) == 5:
+                                    cname[name] = (dn(rr.rdata), getattr(rr, "ttl", 300))
+                                elif getattr(rr, "type", None) == 1:
+                                    arec.setdefault(name, []).append((str(rr.rdata), getattr(rr, "ttl", 300)))
+                            if qname:
+                                chain = [qname]
+                                seen = {qname}
+                                cur = qname
+                                while cur in cname and cname[cur][0] not in seen:
+                                    cur = cname[cur][0]
+                                    chain.append(cur)
+                                    seen.add(cur)
+                                ttls = [cname[n][1] for n in chain[:-1] if n in cname]
+                                final_name = chain[-1]
+                                for ip, a_ttl in arec.get(final_name, []):
+                                    all_ttl = ttls + [a_ttl]
+                                    DIAG.observe_dns(qname, ip, min(all_ttl) if all_ttl else 300, time.time())
+                            else:
+                                for rr in answers:
+                                    if getattr(rr, "type", None) == 1:
+                                        DIAG.observe_dns(dn(rr.rrname), str(rr.rdata), getattr(rr, "ttl", 300), time.time())
                     except Exception:
                         pass
                 else:
@@ -386,18 +421,9 @@ def start_npcap():
                     outgoing, local_port, remote_ip, remote_port = False, dport, ip.src, sport
                 else:
                     return
-                handled = handle_npcap_packet(local_ip, proto, local_port, remote_ip, remote_port, outgoing,
-                                             payload or len(bytes(packet)), flags)
-                if handled and proto == 6 and outgoing and TCP in packet:
-                    try:
-                        raw = bytes(packet[TCP].payload)
-                        if raw and clienthello_names is not None:
-                            names = clienthello_names(raw)
-                            if names:
-                                key = DIAG.connection_key(STATE["process"], STATE["pid"], proto, local_ip, local_port, remote_ip, remote_port)
-                                DIAG.observe_tls_sni(key, names[0])
-                    except Exception:
-                        pass
+                raw_payload = bytes(packet[TCP].payload) if (TCP in packet) else b""
+                handle_npcap_packet(local_ip, proto, local_port, remote_ip, remote_port, outgoing,
+                                    payload or len(bytes(packet)), flags, ts=time.time(), tcp_payload=raw_payload)
             NPCAP_SNIFFER = AsyncSniffer(iface=iface, filter=f"host {STATE['local_ip']}",
                                          prn=packet, store=False)
             NPCAP_SNIFFER.start()
