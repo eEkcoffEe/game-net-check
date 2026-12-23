@@ -209,6 +209,8 @@ class LiveDiagnostics:
             self.candidates[ident]["connections"].append(c["key"])
 
     def apply_dns_cache(self, c, now=None):
+        if c.get("domain_source") == "TLS SNI":
+            return
         now = now or time.time()
         entry = self.dns_cache.get(c["remote_ip"], {})
         for d in list(entry):
@@ -243,6 +245,17 @@ class LiveDiagnostics:
         domains = [d for d, exp in entry.items() if exp > now]
         chosen = domains[0] if len(domains) == 1 else ""
         return chosen
+
+    def observe_tls_sni(self, key, name):
+        c = self.connections.get(key)
+        if not c:
+            return
+        if isinstance(name, (list, tuple)):
+            name = name[0] if name else ""
+        name = str(name).strip().lower().rstrip(".")
+        if name:
+            c["domain"] = name
+            c["domain_source"] = "TLS SNI"
 
     def snapshot(self):
         now = time.time()
