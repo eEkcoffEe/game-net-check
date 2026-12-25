@@ -5,6 +5,7 @@ use std::thread;
 use std::time::Duration;
 
 use ferrisetw::EventRecord;
+
 use ferrisetw::parser::Parser;
 use ferrisetw::provider::Provider;
 use ferrisetw::provider::kernel_providers::{KernelProvider, TCP_IP_PROVIDER};
@@ -84,6 +85,13 @@ fn network_provider(
 
             match fields {
                 (Ok(pid), Ok(src), Ok(dst), Ok(sport), Ok(dport), Ok(size)) => {
+                    let Some(capture_time_us) = windows_time_to_unix_us(record.raw_timestamp()) else {
+                        if counters.errors.fetch_add(1, Ordering::Relaxed) < 3 {
+                            eprintln!("ETW invalid timestamp: {}", record.raw_timestamp());
+                        }
+                        return;
+                    };
+
                     counters.parsed.fetch_add(1, Ordering::Relaxed);
 
                     let sport = u16::from_be(sport);
@@ -127,17 +135,19 @@ fn network_provider(
                         pid,
                         kind: event_kind,
                         size,
+                        capture_time_us,
                     };
 
                     let count = counters.matched[index].fetch_add(1, Ordering::Relaxed);
 
                     if count < 3 {
                         println!(
-                            "ETW event={} flow_key={} PID={} size={}",
+                            "ETW event={} flow_key={} PID={} size={} capture_time_us={}",
                             etw_event.kind,
                             etw_event.flow_key,
                             etw_event.pid,
-                            etw_event.size
+                            etw_event.size,
+                            etw_event.capture_time_us
                         );
                     }
                 }
@@ -174,6 +184,11 @@ fn print_stats(protocol: &str, counters: &Counters, opcodes: &[u8]) {
             counters.matched[index].load(Ordering::Relaxed),
         );
     }
+}
+
+fn windows_time_to_unix_us(raw_timestamp: i64) -> Option<u64> {
+    let ticks = raw_timestamp.checked_sub(116_444_736_000_000_000)?;
+    Some(u64::try_from(ticks).ok()? / 10)
 }
 
 fn protocol_to_name(protocol: Protocol) -> &'static str {

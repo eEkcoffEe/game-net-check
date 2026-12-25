@@ -52,11 +52,16 @@ pub struct EtwEvent {
     pub pid: u32,
     pub kind: EtwEventKind,
     pub size: u32,
+    pub capture_time_us: u64,
 }
 
 impl fmt::Display for EtwEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.flow_key)
+        write!(
+            f,
+            "{} pid={} size={} capture_time_us={}",
+            self.flow_key, self.pid, self.size, self.capture_time_us
+        )
     }
 }
 
