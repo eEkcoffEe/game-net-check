@@ -67,6 +67,12 @@ fn main() -> ExitCode {
                         println!("Interface: {}", stats.interface_name);
                         println!("Packets: {}", stats.packets);
                         println!("Bytes: {}", stats.bytes);
+                        println!("Datalink: {}", stats.datalink);
+                        println!("TCP outbound: {}", stats.tcp_outbound);
+                        println!("TCP inbound: {}", stats.tcp_inbound);
+                        println!("UDP outbound: {}", stats.udp_outbound);
+                        println!("UDP inbound: {}", stats.udp_inbound);
+                        println!("Skipped: {}", stats.skipped);
                         ExitCode::SUCCESS
                     }
                     Err(error) => {
