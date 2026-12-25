@@ -1,4 +1,5 @@
 mod interfaces;
+mod processes;
 
 use std::process::ExitCode;
 
@@ -36,8 +37,23 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        [arg] if arg == "--processes" => match processes::get_processes() {
+            Ok(items) => {
+                println!("Found {} processes:", items.len());
+
+                for process in items {
+                    println!("{} | {}", process.pid, process.name);
+                }
+
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("Process enumeration error: {error}");
+                ExitCode::FAILURE
+            }
+        },
         _ => {
-            eprintln!("Usage: game-net-check [--interfaces]");
+            eprintln!("Usage: game-net-check [--interfaces] [--processes]");
             ExitCode::FAILURE
         }
     }

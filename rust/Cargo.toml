@@ -5,3 +5,4 @@ edition = "2024"
 
 [dependencies]
 pcap = "2.5.0"
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp"] }

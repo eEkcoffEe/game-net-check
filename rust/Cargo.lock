@@ -65,6 +65,7 @@ name = "game-net-check"
 version = "3.0.0-dev"
 dependencies = [
  "pcap",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -101,7 +102,7 @@ dependencies = [
  "libloading",
  "pkg-config",
  "regex",
- "windows-sys",
+ "windows-sys 0.36.1",
 ]
 
 [[package]]
@@ -184,6 +185,15 @@ dependencies = [
  "windows_i686_msvc",
  "windows_x86_64_gnu",
  "windows_x86_64_msvc",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.61.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
+dependencies = [
+ "windows-link",
 ]
 
 [[package]]
