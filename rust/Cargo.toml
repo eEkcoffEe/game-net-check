@@ -1,0 +1,6 @@
+[package]
+name = "game-net-check"
+version = "3.0.0-dev"
+edition = "2024"
+
+[dependencies]
