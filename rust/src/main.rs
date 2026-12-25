@@ -1,3 +1,4 @@
+mod capture;
 mod interfaces;
 mod processes;
 
@@ -12,6 +13,7 @@ fn main() -> ExitCode {
             println!("Architecture: {}", std::env::consts::ARCH);
             ExitCode::SUCCESS
         }
+
         [arg] if arg == "--interfaces" => match interfaces::get_interfaces() {
             Ok(devices) => {
                 println!("Found {} network interfaces:", devices.len());
@@ -20,7 +22,7 @@ fn main() -> ExitCode {
                     println!("Name: {}", device.name);
                     println!(
                         "Description: {}",
-                        device.description.as_deref().map_or("-", |s| s)
+                        device.description.as_deref().unwrap_or("-")
                     );
 
                     for ip in device.ipv4_addresses {
@@ -37,6 +39,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+
         [arg] if arg == "--processes" => match processes::get_processes() {
             Ok(items) => {
                 println!("Found {} processes:", items.len());
@@ -52,8 +55,33 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+
+        [arg, ip] if arg == "--capture" => match ip.parse::<std::net::Ipv4Addr>() {
+            Ok(local_ip) => {
+                println!("Capturing traffic for {local_ip}...");
+                println!("Duration: 10 seconds");
+
+                match capture::capture_for(local_ip, std::time::Duration::from_secs(10)) {
+                    Ok(stats) => {
+                        println!("Interface: {}", stats.interface_name);
+                        println!("Packets: {}", stats.packets);
+                        println!("Bytes: {}", stats.bytes);
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!("Capture error: {error}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("Invalid IPv4 address: {error}");
+                ExitCode::FAILURE
+            }
+        },
+
         _ => {
-            eprintln!("Usage: game-net-check [--interfaces] [--processes]");
+            eprintln!("Usage: game-net-check [--interfaces] [--processes] [--capture IPv4]");
             ExitCode::FAILURE
         }
     }
