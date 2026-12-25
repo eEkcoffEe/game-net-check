@@ -11,6 +11,8 @@ use ferrisetw::provider::kernel_providers::{KernelProvider, TCP_IP_PROVIDER};
 use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::{KernelTrace, TraceTrait};
 
+use crate::network::{EtwEvent, EtwEventKind, FlowKey, Protocol};
+
 #[derive(Debug)]
 pub struct TraceError(String);
 
@@ -31,7 +33,7 @@ struct Counters {
 
 fn network_provider(
     kernel: &KernelProvider,
-    protocol: &'static str,
+    protocol: Protocol,
     local_ip: Option<Ipv4Addr>,
     counters: Arc<Counters>,
 ) -> Provider {
@@ -39,12 +41,19 @@ fn network_provider(
         .add_callback(move |record: &EventRecord, locator: &SchemaLocator| {
             let opcode = record.opcode();
 
-            let (event_type, direction) = match (protocol, opcode) {
-                ("TCP", 10) | ("UDP", 10) => ("send", "outbound"),
-                ("TCP", 11) | ("UDP", 11) => ("receive", "inbound"),
-                ("TCP", 12) => ("connect", "outbound"),
-                ("TCP", 13) => ("disconnect", "none"),
-                _ => return,
+            let (event_kind, _direction) = match protocol {
+                Protocol::Tcp => match opcode {
+                    10 => (EtwEventKind::Send, "outbound"),
+                    11 => (EtwEventKind::Receive, "inbound"),
+                    12 => (EtwEventKind::Connect, "outbound"),
+                    13 => (EtwEventKind::Disconnect, "none"),
+                    _ => return,
+                },
+                Protocol::Udp => match opcode {
+                    10 => (EtwEventKind::Send, "outbound"),
+                    11 => (EtwEventKind::Receive, "inbound"),
+                    _ => return,
+                },
             };
 
             let index = usize::from(opcode - 10);
@@ -80,42 +89,61 @@ fn network_provider(
                     let sport = u16::from_be(sport);
                     let dport = u16::from_be(dport);
 
-                    if let Some(local) = local_ip {
-                        let (IpAddr::V4(src), IpAddr::V4(dst)) = (src, dst) else {
-                            return;
-                        };
-
-                        let (local_port, remote_ip, remote_port) =
-                            match (src == local, dst == local) {
-                                (true, false) => (sport, dst, dport),
-                                (false, true) => (dport, src, sport),
-                                _ => return,
+                    let output = match local_ip {
+                        Some(local) => {
+                            let (IpAddr::V4(src), IpAddr::V4(dst)) = (src, dst) else {
+                                return;
                             };
 
-                        let count = counters.matched[index].fetch_add(1, Ordering::Relaxed);
+                            let (local_port, remote_ip, remote_port) =
+                                match (src == local, dst == local) {
+                                    (true, false) => (sport, dst, dport),
+                                    (false, true) => (dport, src, sport),
+                                    _ => return,
+                                };
 
-                        if count < 3 {
-                            println!(
-                                "{protocol} event={event_type} direction={direction} \
-                                 PID={pid} local={local}:{local_port} \
-                                 remote={remote_ip}:{remote_port} size={size}"
-                            );
+                            FlowKey {
+                                protocol,
+                                local_ip: local,
+                                local_port,
+                                remote_ip,
+                                remote_port,
+                            }
                         }
-                    } else {
-                        let count = counters.matched[index].fetch_add(1, Ordering::Relaxed);
+                        None => {
+                            let count = counters.matched[index].fetch_add(1, Ordering::Relaxed);
 
-                        if count < 3 {
-                            println!(
-                                "{protocol} event={event_type} direction={direction} \
-                                 PID={pid} saddr={src} sport={sport} \
-                                 daddr={dst} dport={dport} size={size}"
-                            );
+                            if count < 3 {
+                                println!(
+                                    "{protocol} event_kind={event_kind} pid={pid} src={src} dst={dst} sport={sport} dport={dport} size={size}"
+                                );
+                            }
+                            return;
                         }
+                    };
+
+                    let etw_event = EtwEvent {
+                        flow_key: output,
+                        pid,
+                        kind: event_kind,
+                        size,
+                    };
+
+                    let count = counters.matched[index].fetch_add(1, Ordering::Relaxed);
+
+                    if count < 3 {
+                        println!(
+                            "ETW event={} flow_key={} PID={} size={}",
+                            etw_event.kind,
+                            etw_event.flow_key,
+                            etw_event.pid,
+                            etw_event.size
+                        );
                     }
                 }
                 other => {
                     if counters.errors.fetch_add(1, Ordering::Relaxed) < 3 {
-                        eprintln!("{protocol} parse error: {other:?}");
+                        eprintln!("ETW parse error: {other:?}");
                     }
                 }
             }
@@ -148,15 +176,23 @@ fn print_stats(protocol: &str, counters: &Counters, opcodes: &[u8]) {
     }
 }
 
+fn protocol_to_name(protocol: Protocol) -> &'static str {
+    match protocol {
+        Protocol::Tcp => "TCP",
+        Protocol::Udp => "UDP",
+    }
+}
+
 pub fn probe(local_ip: Option<Ipv4Addr>, duration: Duration) -> Result<(), TraceError> {
     let tcp = Arc::new(Counters::default());
     let udp = Arc::new(Counters::default());
 
     let udp_kernel = KernelProvider::new("bf3a50c5-a9c9-4988-a005-2df0b7c80f80".into(), 0x00010000);
 
-    let tcp_provider = network_provider(&TCP_IP_PROVIDER, "TCP", local_ip, Arc::clone(&tcp));
+    let tcp_provider =
+        network_provider(&TCP_IP_PROVIDER, Protocol::Tcp, local_ip, Arc::clone(&tcp));
 
-    let udp_provider = network_provider(&udp_kernel, "UDP", local_ip, Arc::clone(&udp));
+    let udp_provider = network_provider(&udp_kernel, Protocol::Udp, local_ip, Arc::clone(&udp));
 
     let session_name = format!("GameNetCheck-Rust-{}", std::process::id());
 
@@ -184,8 +220,8 @@ pub fn probe(local_ip: Option<Ipv4Addr>, duration: Duration) -> Result<(), Trace
         .join()
         .map_err(|_| TraceError("ETW worker panic".into()))??;
 
-    print_stats("TCP", &tcp, &[10, 11, 12, 13]);
-    print_stats("UDP", &udp, &[10, 11]);
+    print_stats(protocol_to_name(Protocol::Tcp), &tcp, &[10, 11, 12, 13]);
+    print_stats(protocol_to_name(Protocol::Udp), &udp, &[10, 11]);
 
     println!("ETW session stopped");
 

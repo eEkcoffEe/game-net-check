@@ -25,6 +25,41 @@ pub enum Direction {
     Inbound,
 }
 
+/// Тип события ETW
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EtwEventKind {
+    Send,
+    Receive,
+    Connect,
+    Disconnect,
+}
+
+impl fmt::Display for EtwEventKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EtwEventKind::Send => write!(f, "send"),
+            EtwEventKind::Receive => write!(f, "receive"),
+            EtwEventKind::Connect => write!(f, "connect"),
+            EtwEventKind::Disconnect => write!(f, "disconnect"),
+        }
+    }
+}
+
+/// Событие ETW
+#[derive(Clone, Debug)]
+pub struct EtwEvent {
+    pub flow_key: FlowKey,
+    pub pid: u32,
+    pub kind: EtwEventKind,
+    pub size: u32,
+}
+
+impl fmt::Display for EtwEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.flow_key)
+    }
+}
+
 impl fmt::Display for Direction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
