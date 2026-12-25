@@ -1,8 +1,15 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
+
+use ferrisetw::EventRecord;
+use ferrisetw::parser::Parser;
+use ferrisetw::provider::Provider;
+use ferrisetw::provider::kernel_providers::{KernelProvider, TCP_IP_PROVIDER};
+use ferrisetw::schema_locator::SchemaLocator;
+use ferrisetw::trace::{KernelTrace, TraceTrait};
 
 #[derive(Debug)]
 pub struct TraceError(String);
@@ -13,50 +20,44 @@ impl std::fmt::Display for TraceError {
     }
 }
 
-use ferrisetw::EventRecord;
-use ferrisetw::parser::Parser;
-use ferrisetw::provider::Provider;
-use ferrisetw::provider::kernel_providers::{KernelProvider, TCP_IP_PROVIDER};
-use ferrisetw::schema_locator::SchemaLocator;
-use ferrisetw::trace::{KernelTrace, TraceTrait};
-
 #[derive(Default)]
 struct Counters {
     events: AtomicU64,
     parsed: AtomicU64,
     errors: AtomicU64,
+    opcodes: [AtomicU64; 4],
+    matched: [AtomicU64; 4],
 }
 
 fn network_provider(
     kernel: &KernelProvider,
     protocol: &'static str,
+    local_ip: Option<Ipv4Addr>,
     counters: Arc<Counters>,
 ) -> Provider {
     Provider::kernel(kernel)
         .add_callback(move |record: &EventRecord, locator: &SchemaLocator| {
             let opcode = record.opcode();
 
-            let supported = match protocol {
-                "TCP" => matches!(opcode, 10..=13),
-                "UDP" => matches!(opcode, 10 | 11),
-                _ => false,
+            let (event_type, direction) = match (protocol, opcode) {
+                ("TCP", 10) | ("UDP", 10) => ("send", "outbound"),
+                ("TCP", 11) | ("UDP", 11) => ("receive", "inbound"),
+                ("TCP", 12) => ("connect", "outbound"),
+                ("TCP", 13) => ("disconnect", "none"),
+                _ => return,
             };
 
-            if !supported {
-                return;
-            }
+            let index = usize::from(opcode - 10);
 
             counters.events.fetch_add(1, Ordering::Relaxed);
+            counters.opcodes[index].fetch_add(1, Ordering::Relaxed);
 
             let schema = match locator.event_schema(record) {
                 Ok(schema) => schema,
                 Err(error) => {
-                    let count = counters.errors.fetch_add(1, Ordering::Relaxed);
-
-                    if count < 3 {
-                        eprintln!("{protocol} schema error: {:?}", error);
+                    if counters.errors.fetch_add(1, Ordering::Relaxed) < 3 {
+                        eprintln!("{protocol} schema error: {error:?}");
                     }
-
                     return;
                 }
             };
@@ -74,25 +75,47 @@ fn network_provider(
 
             match fields {
                 (Ok(pid), Ok(src), Ok(dst), Ok(sport), Ok(dport), Ok(size)) => {
-                    let count = counters.parsed.fetch_add(1, Ordering::Relaxed);
+                    counters.parsed.fetch_add(1, Ordering::Relaxed);
 
-                    if count < 10 {
-                        println!(
-                            "{protocol} opcode={opcode} version={} PID={pid} \
-                                 {src}:{} -> {dst}:{} size={size} \
-                                 raw_ports={sport},{dport}",
-                            record.version(),
-                            u16::from_be(sport),
-                            u16::from_be(dport),
-                        );
+                    let sport = u16::from_be(sport);
+                    let dport = u16::from_be(dport);
+
+                    if let Some(local) = local_ip {
+                        let (IpAddr::V4(src), IpAddr::V4(dst)) = (src, dst) else {
+                            return;
+                        };
+
+                        let (local_port, remote_ip, remote_port) =
+                            match (src == local, dst == local) {
+                                (true, false) => (sport, dst, dport),
+                                (false, true) => (dport, src, sport),
+                                _ => return,
+                            };
+
+                        let count = counters.matched[index].fetch_add(1, Ordering::Relaxed);
+
+                        if count < 3 {
+                            println!(
+                                "{protocol} event={event_type} direction={direction} \
+                                 PID={pid} local={local}:{local_port} \
+                                 remote={remote_ip}:{remote_port} size={size}"
+                            );
+                        }
+                    } else {
+                        let count = counters.matched[index].fetch_add(1, Ordering::Relaxed);
+
+                        if count < 3 {
+                            println!(
+                                "{protocol} event={event_type} direction={direction} \
+                                 PID={pid} saddr={src} sport={sport} \
+                                 daddr={dst} dport={dport} size={size}"
+                            );
+                        }
                     }
                 }
-
                 other => {
-                    let count = counters.errors.fetch_add(1, Ordering::Relaxed);
-
-                    if count < 3 {
-                        eprintln!("{protocol} parse error: {:?}", other);
+                    if counters.errors.fetch_add(1, Ordering::Relaxed) < 3 {
+                        eprintln!("{protocol} parse error: {other:?}");
                     }
                 }
             }
@@ -100,59 +123,69 @@ fn network_provider(
         .build()
 }
 
-pub fn probe(duration: Duration) -> Result<(), TraceError> {
+fn print_stats(protocol: &str, counters: &Counters, opcodes: &[u8]) {
+    println!(
+        "{protocol} events: {}",
+        counters.events.load(Ordering::Relaxed)
+    );
+    println!(
+        "{protocol} parsed: {}",
+        counters.parsed.load(Ordering::Relaxed)
+    );
+    println!(
+        "{protocol} errors: {}",
+        counters.errors.load(Ordering::Relaxed)
+    );
+
+    for &opcode in opcodes {
+        let index = usize::from(opcode - 10);
+
+        println!(
+            "{protocol} opcode={opcode} total={} matched={}",
+            counters.opcodes[index].load(Ordering::Relaxed),
+            counters.matched[index].load(Ordering::Relaxed),
+        );
+    }
+}
+
+pub fn probe(local_ip: Option<Ipv4Addr>, duration: Duration) -> Result<(), TraceError> {
     let tcp = Arc::new(Counters::default());
     let udp = Arc::new(Counters::default());
 
     let udp_kernel = KernelProvider::new("bf3a50c5-a9c9-4988-a005-2df0b7c80f80".into(), 0x00010000);
 
-    let tcp_provider = network_provider(&TCP_IP_PROVIDER, "TCP", Arc::clone(&tcp));
-    let udp_provider = network_provider(&udp_kernel, "UDP", Arc::clone(&udp));
+    let tcp_provider = network_provider(&TCP_IP_PROVIDER, "TCP", local_ip, Arc::clone(&tcp));
+
+    let udp_provider = network_provider(&udp_kernel, "UDP", local_ip, Arc::clone(&udp));
 
     let session_name = format!("GameNetCheck-Rust-{}", std::process::id());
 
-    println!("ETW session: {}", session_name);
+    println!("ETW session: {session_name}");
 
     let (trace, handle) = KernelTrace::new()
         .named(session_name)
         .enable(tcp_provider)
         .enable(udp_provider)
         .start()
-        .map_err(|e| TraceError(format!("KernelTrace::start failed: {:?}", e)))?;
+        .map_err(|e| TraceError(format!("ETW start failed: {e:?}")))?;
 
     let worker = thread::spawn(move || {
         KernelTrace::process_from_handle(handle)
-            .map_err(|e| TraceError(format!("KernelTrace::process_from_handle failed: {:?}", e)))
+            .map_err(|e| TraceError(format!("ETW processing failed: {e:?}")))
     });
 
     thread::sleep(duration);
 
     trace
         .stop()
-        .map_err(|e| TraceError(format!("KernelTrace::stop failed: {:?}", e)))?;
+        .map_err(|e| TraceError(format!("ETW stop failed: {e:?}")))?;
 
-    let worker_result = worker.join();
+    worker
+        .join()
+        .map_err(|_| TraceError("ETW worker panic".into()))??;
 
-    match worker_result {
-        Ok(result) => match result {
-            Ok(()) => {}
-            Err(error) => return Err(TraceError(format!("ETW worker failed: {:?}", error))),
-        },
-        Err(e) => {
-            return Err(TraceError(format!(
-                "ETW worker thread panic or join failed: {:?}",
-                e
-            )));
-        }
-    };
-
-    println!("TCP events: {}", tcp.events.load(Ordering::Relaxed));
-    println!("TCP parsed: {}", tcp.parsed.load(Ordering::Relaxed));
-    println!("TCP errors: {}", tcp.errors.load(Ordering::Relaxed));
-
-    println!("UDP events: {}", udp.events.load(Ordering::Relaxed));
-    println!("UDP parsed: {}", udp.parsed.load(Ordering::Relaxed));
-    println!("UDP errors: {}", udp.errors.load(Ordering::Relaxed));
+    print_stats("TCP", &tcp, &[10, 11, 12, 13]);
+    print_stats("UDP", &udp, &[10, 11]);
 
     println!("ETW session stopped");
 

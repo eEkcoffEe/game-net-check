@@ -80,21 +80,32 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        [arg] if arg == "--etw" => {
-            println!("Starting ETW capture for 10 seconds");
 
-            match etw::probe(std::time::Duration::from_secs(10)) {
+        [arg] if arg == "--etw" => match etw::probe(None, std::time::Duration::from_secs(10)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("ETW error: {error}");
+                ExitCode::FAILURE
+            }
+        },
+
+        [arg, ip] if arg == "--etw" => match ip.parse::<std::net::Ipv4Addr>() {
+            Ok(local_ip) => match etw::probe(Some(local_ip), std::time::Duration::from_secs(10)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("ETW error: {error}");
                     ExitCode::FAILURE
                 }
+            },
+            Err(error) => {
+                eprintln!("Invalid IPv4 address: {error}");
+                ExitCode::FAILURE
             }
-        }
+        },
 
         _ => {
             eprintln!(
-                "Usage: game-net-check [--interfaces] [--processes] [--capture IPv4] [--etw]"
+                "Usage: game-net-check [--interfaces] [--processes] [--capture IPv4] [--etw [IPv4]]"
             );
             ExitCode::FAILURE
         }
