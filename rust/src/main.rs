@@ -96,6 +96,17 @@ fn main() -> ExitCode {
             }
         },
 
+        [arg, ip] if arg == "--etw-callback" => match etw::probe_with_callback_ipv4(ip) {
+            Ok(count) => {
+                println!("ETW callback events: {count}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("ETW error: {error}");
+                ExitCode::FAILURE
+            }
+        },
+
         [arg, ip] if arg == "--etw" => match ip.parse::<std::net::Ipv4Addr>() {
             Ok(local_ip) => match etw::probe(Some(local_ip), std::time::Duration::from_secs(10)) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -112,7 +123,7 @@ fn main() -> ExitCode {
 
         _ => {
             eprintln!(
-                "Usage: game-net-check [--interfaces] [--processes] [--capture IPv4] [--etw [IPv4]]"
+                "Usage: game-net-check [--interfaces] [--processes] [--capture IPv4] [--etw [IPv4]] [--etw-callback IPv4]"
             );
             ExitCode::FAILURE
         }

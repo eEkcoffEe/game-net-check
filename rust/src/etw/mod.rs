@@ -14,6 +14,8 @@ use ferrisetw::trace::{KernelTrace, TraceTrait};
 
 use crate::network::{EtwEvent, EtwEventKind, FlowKey, Protocol};
 
+pub type EtwCallback = Arc<dyn Fn(EtwEvent) + Send + Sync + 'static>;
+
 #[derive(Debug)]
 pub struct TraceError(String);
 
@@ -36,8 +38,12 @@ fn network_provider(
     kernel: &KernelProvider,
     protocol: Protocol,
     local_ip: Option<Ipv4Addr>,
-    counters: Arc<Counters>,
+    _counters: Arc<Counters>,
+    _callback: Option<EtwCallback>,
 ) -> Provider {
+    let counters = _counters.clone();
+    let callback = _callback.clone();
+
     Provider::kernel(kernel)
         .add_callback(move |record: &EventRecord, locator: &SchemaLocator| {
             let opcode = record.opcode();
@@ -85,7 +91,8 @@ fn network_provider(
 
             match fields {
                 (Ok(pid), Ok(src), Ok(dst), Ok(sport), Ok(dport), Ok(size)) => {
-                    let Some(capture_time_us) = windows_time_to_unix_us(record.raw_timestamp()) else {
+                    let Some(capture_time_us) = windows_time_to_unix_us(record.raw_timestamp())
+                    else {
                         if counters.errors.fetch_add(1, Ordering::Relaxed) < 3 {
                             eprintln!("ETW invalid timestamp: {}", record.raw_timestamp());
                         }
@@ -97,41 +104,39 @@ fn network_provider(
                     let sport = u16::from_be(sport);
                     let dport = u16::from_be(dport);
 
-                    let output = match local_ip {
-                        Some(local) => {
-                            let (IpAddr::V4(src), IpAddr::V4(dst)) = (src, dst) else {
-                                return;
-                            };
-
-                            let (local_port, remote_ip, remote_port) =
-                                match (src == local, dst == local) {
-                                    (true, false) => (sport, dst, dport),
-                                    (false, true) => (dport, src, sport),
-                                    _ => return,
+                    let etw_event = EtwEvent {
+                        flow_key: match local_ip {
+                            Some(local) => {
+                                let (IpAddr::V4(src), IpAddr::V4(dst)) = (src, dst) else {
+                                    return;
                                 };
 
-                            FlowKey {
-                                protocol,
-                                local_ip: local,
-                                local_port,
-                                remote_ip,
-                                remote_port,
-                            }
-                        }
-                        None => {
-                            let count = counters.matched[index].fetch_add(1, Ordering::Relaxed);
+                                let (local_port, remote_ip, remote_port) =
+                                    match (src == local, dst == local) {
+                                        (true, false) => (sport, dst, dport),
+                                        (false, true) => (dport, src, sport),
+                                        _ => return,
+                                    };
 
-                            if count < 3 {
-                                println!(
-                                    "{protocol} event_kind={event_kind} pid={pid} src={src} dst={dst} sport={sport} dport={dport} size={size}"
-                                );
+                                FlowKey {
+                                    protocol,
+                                    local_ip: local,
+                                    local_port,
+                                    remote_ip,
+                                    remote_port,
+                                }
+                            },
+                            None => {
+                                let count = counters.matched[index].fetch_add(1, Ordering::Relaxed);
+                                if count < 3 {
+                                    println!(
+                                        "ETW event={:?} PID={} sport={} dport={} size={}",
+                                        event_kind, pid, sport, dport, size
+                                    );
+                                }
+                                return;
                             }
-                            return;
-                        }
-                    };
-
-                    let etw_event = EtwEvent {
-                        flow_key: output,
+                        },
                         pid,
                         kind: event_kind,
                         size,
@@ -140,9 +145,11 @@ fn network_provider(
 
                     let count = counters.matched[index].fetch_add(1, Ordering::Relaxed);
 
-                    if count < 3 {
+                    if let Some(cb) = callback.as_ref() {
+                        cb(etw_event.clone());
+                    } else if count < 3 {
                         println!(
-                            "ETW event={} flow_key={} PID={} size={} capture_time_us={}",
+                            "ETW event={:?} flow_key={} PID={} size={} capture_time_us={}",
                             etw_event.kind,
                             etw_event.flow_key,
                             etw_event.pid,
@@ -198,16 +205,31 @@ fn protocol_to_name(protocol: Protocol) -> &'static str {
     }
 }
 
-pub fn probe(local_ip: Option<Ipv4Addr>, duration: Duration) -> Result<(), TraceError> {
+pub fn probe_with_callback(
+    local_ip: Option<Ipv4Addr>,
+    duration: Duration,
+    callback: Option<EtwCallback>,
+) -> Result<(), TraceError> {
     let tcp = Arc::new(Counters::default());
     let udp = Arc::new(Counters::default());
 
     let udp_kernel = KernelProvider::new("bf3a50c5-a9c9-4988-a005-2df0b7c80f80".into(), 0x00010000);
 
-    let tcp_provider =
-        network_provider(&TCP_IP_PROVIDER, Protocol::Tcp, local_ip, Arc::clone(&tcp));
+    let tcp_provider = network_provider(
+        &TCP_IP_PROVIDER,
+        Protocol::Tcp,
+        local_ip,
+        Arc::clone(&tcp),
+        callback.clone(),
+    );
 
-    let udp_provider = network_provider(&udp_kernel, Protocol::Udp, local_ip, Arc::clone(&udp));
+    let udp_provider = network_provider(
+        &udp_kernel,
+        Protocol::Udp,
+        local_ip,
+        Arc::clone(&udp),
+        callback.clone(),
+    );
 
     let session_name = format!("GameNetCheck-Rust-{}", std::process::id());
 
@@ -241,4 +263,32 @@ pub fn probe(local_ip: Option<Ipv4Addr>, duration: Duration) -> Result<(), Trace
     println!("ETW session stopped");
 
     Ok(())
+}
+
+pub fn probe(local_ip: Option<Ipv4Addr>, duration: Duration) -> Result<(), TraceError> {
+    probe_with_callback(local_ip, duration, None)
+}
+
+pub fn probe_with_callback_ipv4(ip_addr: &str) -> Result<u64, TraceError> {
+    let ip = ip_addr
+        .parse::<Ipv4Addr>()
+        .map_err(|e| TraceError(format!("Invalid IPv4 address: {}", e)))?;
+
+    // Счётчик для callback-событий
+    let callback_counter = Arc::new(AtomicU64::new(0));
+
+    // Создаём callback, который увеличивает счётчик при каждом событии
+    let local_ip_for_callback = Some(ip);
+    let callback_counter_clone = Arc::clone(&callback_counter);
+    let etw_callback: EtwCallback = Arc::new(move |_event: EtwEvent| {
+        callback_counter_clone.fetch_add(1, Ordering::Relaxed);
+    });
+
+    probe_with_callback(
+        local_ip_for_callback,
+        Duration::from_secs(10),
+        Some(etw_callback),
+    )?;
+
+    Ok(callback_counter.load(Ordering::Relaxed))
 }
