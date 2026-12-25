@@ -1,4 +1,5 @@
 mod capture;
+mod etw;
 mod interfaces;
 mod processes;
 
@@ -79,9 +80,22 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        [arg] if arg == "--etw" => {
+            println!("Starting ETW capture for 10 seconds");
+
+            match etw::probe(std::time::Duration::from_secs(10)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("ETW error: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
 
         _ => {
-            eprintln!("Usage: game-net-check [--interfaces] [--processes] [--capture IPv4]");
+            eprintln!(
+                "Usage: game-net-check [--interfaces] [--processes] [--capture IPv4] [--etw]"
+            );
             ExitCode::FAILURE
         }
     }
