@@ -2,24 +2,10 @@ use std::error::Error;
 use std::io;
 use std::net::Ipv4Addr;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::interfaces::get_interfaces;
-
-#[derive(Clone, Copy)]
-enum Transport {
-    Tcp(u8),
-    Udp,
-}
-
-struct PacketInfo {
-    transport: Transport,
-    local_port: u16,
-    remote_ip: Ipv4Addr,
-    remote_port: u16,
-    outgoing: bool,
-    payload_len: usize,
-}
+use crate::network::{Direction, FlowKey, PacketEvent, Protocol};
 
 pub struct CaptureStats {
     pub interface_name: String,
@@ -38,7 +24,8 @@ fn parse_packet(
     datalink: i32,
     local_ip: Ipv4Addr,
     wire_len: usize,
-) -> Option<PacketInfo> {
+    capture_time_us: u64,
+) -> Option<PacketEvent> {
     let offset = match datalink {
         // Ethernet
         1 => {
@@ -103,7 +90,7 @@ fn parse_packet(
     let transport_len = total_len - ihl;
     let transport = ip.get(ihl..total_len.min(ip.len()))?;
 
-    let (protocol, sport, dport, payload_len) = match header[9] {
+    let (protocol, tcp_flags, sport, dport, payload_len) = match header[9] {
         // TCP
         6 => {
             let tcp = transport.get(..20)?;
@@ -115,7 +102,8 @@ fn parse_packet(
             }
 
             (
-                Transport::Tcp(tcp[13]),
+                Protocol::Tcp,
+                tcp[13],
                 u16::from_be_bytes([tcp[0], tcp[1]]),
                 u16::from_be_bytes([tcp[2], tcp[3]]),
                 transport_len - tcp_len,
@@ -133,7 +121,8 @@ fn parse_packet(
             }
 
             (
-                Transport::Udp,
+                Protocol::Udp,
+                0,
                 u16::from_be_bytes([udp[0], udp[1]]),
                 u16::from_be_bytes([udp[2], udp[3]]),
                 udp_len - 8,
@@ -149,17 +138,41 @@ fn parse_packet(
         (dport, src, sport)
     };
 
-    Some(PacketInfo {
-        transport: protocol,
+    let flow_key = FlowKey {
+        protocol,
+        local_ip,
         local_port,
         remote_ip,
         remote_port,
-        outgoing,
+    };
+
+    let direction = if outgoing {
+        Direction::Outbound
+    } else {
+        Direction::Inbound
+    };
+
+    let event = PacketEvent::new(
+        flow_key,
+        direction,
+        capture_time_us,
+        wire_len,
         payload_len,
-    })
+        if protocol == Protocol::Tcp {
+            Some(tcp_flags)
+        } else {
+            None
+        },
+    );
+
+    Some(event)
 }
 
-pub fn capture_for(local_ip: Ipv4Addr, duration: Duration) -> Result<CaptureStats, Box<dyn Error>> {
+pub fn capture_with_callback(
+    local_ip: Ipv4Addr,
+    duration: Duration,
+    mut callback: impl FnMut(PacketEvent),
+) -> Result<CaptureStats, Box<dyn Error>> {
     let mut devices = get_interfaces()?
         .into_iter()
         .filter(|device| device.ipv4_addresses.contains(&local_ip));
@@ -211,7 +224,7 @@ pub fn capture_for(local_ip: Ipv4Addr, duration: Duration) -> Result<CaptureStat
         skipped: 0,
     };
 
-    let start = Instant::now();
+    let start = std::time::Instant::now();
 
     while start.elapsed() < duration {
         match capture.next_packet() {
@@ -219,38 +232,44 @@ pub fn capture_for(local_ip: Ipv4Addr, duration: Duration) -> Result<CaptureStat
                 stats.packets += 1;
                 stats.bytes += u64::from(packet.header.len);
 
-                let Some(info) =
-                    parse_packet(packet.data, datalink, local_ip, packet.header.len as usize)
+                let sec = packet.header.ts.tv_sec;
+                let usec = packet.header.ts.tv_usec;
+
+                if sec < 0 || !(0..=999_999).contains(&usec) {
+                    stats.skipped += 1;
+                    continue;
+                }
+
+                let Some(capture_time_us) = (sec as u64)
+                    .checked_mul(1_000_000)
+                    .and_then(|seconds| seconds.checked_add(usec as u64))
                 else {
                     stats.skipped += 1;
                     continue;
                 };
 
-                let counter = match (info.transport, info.outgoing) {
-                    (Transport::Tcp(_), true) => &mut stats.tcp_outbound,
-                    (Transport::Tcp(_), false) => &mut stats.tcp_inbound,
-                    (Transport::Udp, true) => &mut stats.udp_outbound,
-                    (Transport::Udp, false) => &mut stats.udp_inbound,
+                let event = match parse_packet(
+                    packet.data,
+                    datalink,
+                    local_ip,
+                    packet.header.len as usize,
+                    capture_time_us,
+                ) {
+                    Some(event) => event,
+                    None => {
+                        stats.skipped += 1;
+                        continue;
+                    }
                 };
 
-                *counter += 1;
-
-                if *counter <= 3 {
-                    let direction = if info.outgoing { "outbound" } else { "inbound" };
-
-                    let protocol = match info.transport {
-                        Transport::Tcp(flags) => {
-                            format!("TCP flags=0x{flags:02x}")
-                        }
-                        Transport::Udp => String::from("UDP"),
-                    };
-
-                    println!(
-                        "{protocol} direction={direction} \
-                         local={local_ip}:{} remote={}:{} payload={}",
-                        info.local_port, info.remote_ip, info.remote_port, info.payload_len,
-                    );
+                match (event.flow_key.protocol, event.direction) {
+                    (Protocol::Tcp, Direction::Outbound) => stats.tcp_outbound += 1,
+                    (Protocol::Tcp, Direction::Inbound) => stats.tcp_inbound += 1,
+                    (Protocol::Udp, Direction::Outbound) => stats.udp_outbound += 1,
+                    (Protocol::Udp, Direction::Inbound) => stats.udp_inbound += 1,
                 }
+
+                callback(event);
             }
 
             Err(pcap::Error::TimeoutExpired) => {
@@ -262,4 +281,44 @@ pub fn capture_for(local_ip: Ipv4Addr, duration: Duration) -> Result<CaptureStat
     }
 
     Ok(stats)
+}
+
+pub fn capture_for(local_ip: Ipv4Addr, duration: Duration) -> Result<CaptureStats, Box<dyn Error>> {
+    let mut seen_count: std::collections::HashMap<(Protocol, Direction), u32> =
+        std::collections::HashMap::new();
+
+    let callback = |event: PacketEvent| {
+        let key = (event.flow_key.protocol, event.direction);
+        let count = seen_count.entry(key).or_insert(0);
+
+        if *count < 3 {
+            let protocol_str = match event.flow_key.protocol {
+                Protocol::Tcp => String::from("TCP"),
+                Protocol::Udp => String::from("UDP"),
+            };
+
+            let tcp_flags_str = match event.tcp_flags {
+                Some(flags) => format!("flags=0x{:02x}", flags),
+                None => String::from("flags=none"),
+            };
+
+            println!(
+                "{} direction={} local={}:{} remote={}:{} payload={} original={} capture_time={}us {}",
+                protocol_str,
+                event.direction,
+                event.flow_key.local_ip,
+                event.flow_key.local_port,
+                event.flow_key.remote_ip,
+                event.flow_key.remote_port,
+                event.payload_size,
+                event.original_size,
+                event.capture_time_us,
+                tcp_flags_str
+            );
+
+            *count += 1;
+        }
+    };
+
+    capture_with_callback(local_ip, duration, callback)
 }

@@ -1,6 +1,7 @@
 mod capture;
 mod etw;
 mod interfaces;
+mod network;
 mod processes;
 
 use std::process::ExitCode;
