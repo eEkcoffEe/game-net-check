@@ -546,11 +546,75 @@ fn run_monitor(local_ip: std::net::Ipv4Addr, exe: &str, seconds: &str) -> Result
     println!("Monitoring traffic for {local_ip}...");
     println!("Duration: {duration_secs} seconds");
 
+    // Дифф целевых PID для вывода: снимки приходят каждую секунду
+    let last_pids = std::cell::RefCell::new(Vec::new());
+    let last_complete = std::cell::Cell::new(true);
     let result = live_monitor::run_live_monitor(
         local_ip,
         exe,
         Some(std::time::Duration::from_secs(duration_secs)),
+        None,
+        Some(&|snapshot: &live_monitor::LiveMonitorSnapshot| {
+            let added: Vec<u32> = snapshot
+                .target_pids
+                .iter()
+                .copied()
+                .filter(|pid| !last_pids.borrow().contains(pid))
+                .collect();
+            let removed: Vec<u32> = last_pids
+                .borrow()
+                .iter()
+                .copied()
+                .filter(|pid| !snapshot.target_pids.contains(pid))
+                .collect();
+            if !added.is_empty() || !removed.is_empty() {
+                println!("target pids: added={added:?} removed={removed:?}");
+            }
+            *last_pids.borrow_mut() = snapshot.target_pids.clone();
+            last_complete.set(snapshot.complete);
+            println!(
+                "monitor: flows={} tcp_candidates={} udp_candidates={} packets={} etw={} target_in={} target_out={} dropped_etw={} dropped_packets={} pids={:?}",
+                snapshot.flows.len(),
+                snapshot.tcp_candidates.len(),
+                snapshot.udp_candidates.len(),
+                snapshot.total_packets,
+                snapshot.etw_events,
+                snapshot.target_inbound_packets,
+                snapshot.target_outbound_packets,
+                snapshot.dropped_etw,
+                snapshot.dropped_packets,
+                snapshot.target_pids,
+            );
+        }),
     )?;
+
+    println!(
+        "final: complete={} flows={} tcp_candidates={} udp_candidates={} packets={} etw={} known_pid={} unknown_pid={} dropped_etw={} dropped_packets={} late_events={} late_etw={} late_packets={} late_pid_updates={} buffer_full_events={} flow_limit_rejections={} tcp_limit_rejections={} udp_limit_rejections={} watermark_us={:?} max_etw_delay_us={} max_packet_delay_us={} etw_error={} capture_error={}",
+        result.snapshot.monitor.complete,
+        result.snapshot.monitor.flows.len(),
+        result.snapshot.monitor.tcp_candidates.len(),
+        result.snapshot.monitor.udp_candidates.len(),
+        result.snapshot.monitor.total_packets,
+        result.snapshot.monitor.etw_events,
+        result.snapshot.monitor.known_pid_packets,
+        result.snapshot.monitor.unknown_pid_packets,
+        result.dropped_etw,
+        result.dropped_packets,
+        result.snapshot.late_events,
+        result.late_etw,
+        result.late_packets,
+        result.late_pid_updates,
+        result.snapshot.buffer_full_events,
+        result.snapshot.monitor.flow_limit_rejections,
+        result.snapshot.monitor.tcp_limit_rejections,
+        result.snapshot.monitor.udp_limit_rejections,
+        result.snapshot.watermark_us,
+        result.max_etw_delay_us,
+        result.max_packet_delay_us,
+        result.etw_error.as_deref().unwrap_or("-"),
+        result.capture_error.as_deref().unwrap_or("-"),
+    );
+    println!("system-level losses: unknown (ETW/Npcap internal buffers are not measured)");
 
     if let Some(stats) = &result.capture_stats {
         println!("Interface: {}", stats.interface_name);
@@ -565,6 +629,7 @@ fn run_monitor(local_ip: std::net::Ipv4Addr, exe: &str, seconds: &str) -> Result
     }
 
     let complete = result.snapshot.monitor.complete
+        && last_complete.get()
         && result.dropped_etw == 0
         && result.dropped_packets == 0
         && result.etw_error.is_none()

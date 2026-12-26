@@ -8,11 +8,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::capture::{CaptureStats, capture_stoppable};
 use crate::correlation::CorrelationEvent;
 use crate::etw::{EtwCallback, probe_stoppable};
+use crate::flow_stats::FlowStats;
 use crate::monitor_pipeline::{MonitorPipeline, PipelineSnapshot};
 use crate::network::{EtwEvent, PacketEvent};
 use crate::processes::get_processes;
 use crate::reorder::ReorderError;
 use crate::target_pids::TargetPidTracker;
+use crate::tcp_diagnostics::TcpCandidate;
+use crate::udp_diagnostics::UdpCandidate;
 
 /// Размер очереди событий между сборщиками и обработчиком
 const QUEUE_CAPACITY: usize = 100_000;
@@ -33,11 +36,31 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// главного цикла: не даёт циклу голодать при плотном трафике
 const DRAIN_BATCH_LIMIT: usize = 10_000;
 
+/// Снимок статистики мониторинга, передаваемый callback каждую секунду
+pub struct LiveMonitorSnapshot {
+    pub flows: Vec<FlowStats>,
+    pub target_pids: Vec<u32>,
+    pub tcp_candidates: Vec<TcpCandidate>,
+    pub udp_candidates: Vec<UdpCandidate>,
+    pub total_packets: u64,
+    pub etw_events: u64,
+    pub target_inbound_packets: u64,
+    pub target_outbound_packets: u64,
+    pub dropped_etw: u64,
+    pub dropped_packets: u64,
+    pub complete: bool,
+}
+
 /// Итог непрерывного мониторинга
 pub struct LiveMonitorResult {
     pub snapshot: PipelineSnapshot,
     pub dropped_etw: u64,
     pub dropped_packets: u64,
+    pub late_etw: u64,
+    pub late_packets: u64,
+    pub late_pid_updates: u64,
+    pub max_etw_delay_us: u64,
+    pub max_packet_delay_us: u64,
     pub capture_stats: Option<CaptureStats>,
     pub etw_error: Option<String>,
     pub capture_error: Option<String>,
@@ -84,26 +107,27 @@ fn drain_queue(
 
 /// Непрерывный мониторинг: параллельные сборщики ETW и Npcap
 /// пишут события в очередь через неблокирующий try_send,
-/// главный поток обрабатывает их через MonitorPipeline,
-/// обновляет целевые PID и выводит статистику каждую секунду.
+/// главный поток обрабатывает их через MonitorPipeline
+/// и обновляет целевые PID. Статистика каждую секунду передаётся
+/// в callback; консольный вывод полностью принадлежит вызывающему коду.
 /// Мониторинг продолжается при отсутствии целевого процесса
-/// и завершается по истечении длительности или сигналу остановки.
+/// и завершается по истечении длительности или по внешнему
+/// сигналу остановки.
 pub fn run_live_monitor(
     local_ip: Ipv4Addr,
     exe: &str,
     duration: Option<Duration>,
+    stop: Option<Arc<AtomicBool>>,
+    on_stats: Option<&dyn Fn(&LiveMonitorSnapshot)>,
 ) -> Result<LiveMonitorResult, String> {
     // Снимок целевых PID до запуска коллекторов:
     // начальный набор известен с первой секунды мониторинга
     let mut tracker = TargetPidTracker::new(exe);
     let initial_processes =
         get_processes().map_err(|error| format!("Process enumeration error: {error}"))?;
-    let (added, removed) = tracker.update(&initial_processes);
-    if !added.is_empty() || !removed.is_empty() {
-        println!("target pids: added={added:?} removed={removed:?}");
-    }
+    tracker.update(&initial_processes);
 
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = stop.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
     let dropped_etw = Arc::new(AtomicU64::new(0));
     let dropped_packets = Arc::new(AtomicU64::new(0));
     let late_etw = Arc::new(AtomicU64::new(0));
@@ -222,7 +246,6 @@ pub fn run_live_monitor(
                     let (added, removed) = tracker.update(&processes);
 
                     if !added.is_empty() || !removed.is_empty() {
-                        println!("target pids: added={added:?} removed={removed:?}");
                         match pipeline.push_target_pids(now_us, tracker.pids().clone()) {
                             Ok(()) => {}
                             Err(ReorderError::LateEvent) => {
@@ -256,23 +279,24 @@ pub fn run_live_monitor(
                 snapshot.monitor.udp_candidates.clear();
             }
 
-            let monitor = &snapshot.monitor;
+            if let Some(on_stats) = on_stats {
+                let mut pids: Vec<u32> = tracker.pids().iter().copied().collect();
+                pids.sort_unstable();
 
-            let mut pids: Vec<u32> = tracker.pids().iter().copied().collect();
-            pids.sort_unstable();
-
-            println!(
-                "monitor: flows={} tcp_candidates={} udp_candidates={} packets={} etw={} target_in={} target_out={} dropped_etw={} dropped_packets={} pids={pids:?}",
-                monitor.flows.len(),
-                monitor.tcp_candidates.len(),
-                monitor.udp_candidates.len(),
-                monitor.total_packets,
-                monitor.etw_events,
-                monitor.target_inbound_packets,
-                monitor.target_outbound_packets,
-                dropped_etw.load(Ordering::Relaxed),
-                dropped_packets.load(Ordering::Relaxed),
-            );
+                on_stats(&LiveMonitorSnapshot {
+                    flows: snapshot.monitor.flows.clone(),
+                    target_pids: pids,
+                    tcp_candidates: snapshot.monitor.tcp_candidates.clone(),
+                    udp_candidates: snapshot.monitor.udp_candidates.clone(),
+                    total_packets: snapshot.monitor.total_packets,
+                    etw_events: snapshot.monitor.etw_events,
+                    target_inbound_packets: snapshot.monitor.target_inbound_packets,
+                    target_outbound_packets: snapshot.monitor.target_outbound_packets,
+                    dropped_etw: dropped_etw.load(Ordering::Relaxed),
+                    dropped_packets: dropped_packets.load(Ordering::Relaxed),
+                    complete: snapshot.monitor.complete,
+                });
+            }
         }
 
         // Без лишнего ожидания при непустой очереди:
@@ -335,38 +359,15 @@ pub fn run_live_monitor(
         snapshot.monitor.udp_candidates.clear();
     }
 
-    println!(
-        "final: complete={} flows={} tcp_candidates={} udp_candidates={} packets={} etw={} known_pid={} unknown_pid={} dropped_etw={} dropped_packets={} late_events={} late_etw={} late_packets={} late_pid_updates={} buffer_full_events={} flow_limit_rejections={} tcp_limit_rejections={} udp_limit_rejections={} watermark_us={:?} max_etw_delay_us={} max_packet_delay_us={} etw_error={} capture_error={}",
-        snapshot.monitor.complete,
-        snapshot.monitor.flows.len(),
-        snapshot.monitor.tcp_candidates.len(),
-        snapshot.monitor.udp_candidates.len(),
-        snapshot.monitor.total_packets,
-        snapshot.monitor.etw_events,
-        snapshot.monitor.known_pid_packets,
-        snapshot.monitor.unknown_pid_packets,
-        dropped_etw,
-        dropped_packets,
-        snapshot.late_events,
-        late_etw,
-        late_packets,
-        late_pid_updates,
-        snapshot.buffer_full_events,
-        snapshot.monitor.flow_limit_rejections,
-        snapshot.monitor.tcp_limit_rejections,
-        snapshot.monitor.udp_limit_rejections,
-        snapshot.watermark_us,
-        max_etw_delay_us,
-        max_packet_delay_us,
-        etw_error.as_deref().unwrap_or("-"),
-        capture_error.as_deref().unwrap_or("-"),
-    );
-    println!("system-level losses: unknown (ETW/Npcap internal buffers are not measured)");
-
     Ok(LiveMonitorResult {
         snapshot,
         dropped_etw,
         dropped_packets,
+        late_etw,
+        late_packets,
+        late_pid_updates,
+        max_etw_delay_us,
+        max_packet_delay_us,
         capture_stats,
         etw_error,
         capture_error,
