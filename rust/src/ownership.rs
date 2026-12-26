@@ -1,6 +1,9 @@
 use crate::network::{EtwEvent, EtwEventKind, FlowKey, Protocol};
 use std::collections::HashMap;
 
+/// Время жизни владельца потока в микросекундах (120 секунд)
+const FLOW_OWNER_TTL_US: u64 = 120_000_000;
+
 /// Таблица владельцев сетевых соединений
 pub struct FlowOwners {
     /// Карта ключ потока -> (владелец PID, последняя временная метка записи)
@@ -61,6 +64,23 @@ impl FlowOwners {
         self.owners
             .get(key)
             .and_then(|(pid, _ts)| if *pid != 0 { Some(*pid) } else { None })
+    }
+
+    /// Удаление записей старше FLOW_OWNER_TTL_US
+    /// Возвращает количество удалённых записей
+    pub fn prune_expired(&mut self, now_us: u64) -> usize {
+        let ttl = FLOW_OWNER_TTL_US;
+        let before = self.owners.len();
+
+        // Удаляем устаревшие записи независимо от PID, включая PID=0
+        // Записи с timestamp == now_us - TTL удаляются (равно или больше)
+        self.owners.retain(|_key, (_pid, ts)| {
+            let age = now_us.saturating_sub(*ts);
+            age < ttl
+        });
+
+        let after = self.owners.len();
+        before.saturating_sub(after)
     }
 }
 
@@ -495,5 +515,81 @@ mod tests {
 
         owners.observe(&event(key, 2222, EtwEventKind::Connect, 5_000_000));
         assert_eq!(owners.owner(&key), Some(2222));
+    }
+
+    #[test]
+    fn test_fresh_record_preserved() {
+        let mut owners = FlowOwners::new();
+        let key = sample_key(Protocol::Tcp);
+
+        // Добавляем запись с timestamp=100_000_000
+        owners.observe(&event(key, 1111, EtwEventKind::Connect, 100_000_000));
+
+        let now_us = 200_000_000;
+        let removed = owners.prune_expired(now_us);
+
+        // Разница 100_000_000 < TTL (120_000_000), запись должна сохраниться
+        assert_eq!(removed, 0);
+        assert_eq!(owners.owner(&key), Some(1111));
+    }
+
+    #[test]
+    fn test_boundary_ttl_removed() {
+        let mut owners = FlowOwners::new();
+        let key = sample_key(Protocol::Tcp);
+
+        // Добавляем запись с timestamp=now - TTL
+        let now_us = 200_000_000;
+        let ttl = FLOW_OWNER_TTL_US;
+        owners.observe(&event(key, 1111, EtwEventKind::Connect, now_us - ttl));
+
+        let removed = owners.prune_expired(now_us);
+
+        // Разница == TTL, запись должна быть удалена
+        assert_eq!(removed, 1);
+        assert!(owners.owner(&key).is_none());
+    }
+
+    #[test]
+    fn test_expired_record_pid_zero_removed() {
+        let mut owners = FlowOwners::new();
+        let key = sample_key(Protocol::Tcp);
+
+        // 1. Создаём TCP-соединение через Connect с PID=1111 и timestamp=1_000_000
+        owners.observe(&event(key, 1111, EtwEventKind::Connect, 1_000_000));
+
+        // 2. Передаём Disconnect с PID=1111 и timestamp=2_000_000
+        owners.observe(&event(key, 1111, EtwEventKind::Disconnect, 2_000_000));
+
+        // 3. Проверяем наличие записи (0, 2_000_000) в карте owners
+        assert!(owners.owners.contains_key(&key));
+        assert_eq!(
+            owners.owners.get(&key).map(|(pid, ts)| (*pid, *ts)),
+            Some((0, 2_000_000))
+        );
+
+        // 4. Вызываем prune_expired с now_us=122_000_000
+        let now_us = 122_000_000;
+        let removed = owners.prune_expired(now_us);
+
+        // 5. Проверяем отсутствие ключа через contains_key()
+        assert!(!owners.owners.contains_key(&key));
+        assert_eq!(removed, 1);
+    }
+
+    #[test]
+    fn test_future_timestamp_preserved() {
+        let mut owners = FlowOwners::new();
+        let key = sample_key(Protocol::Tcp);
+
+        // Добавляем запись с timestamp > now_us (будущее время)
+        let now_us = 200_000_000;
+        owners.observe(&event(key, 1111, EtwEventKind::Connect, now_us + 1_000_000));
+
+        let removed = owners.prune_expired(now_us);
+
+        // Запись с timestamp > now_us должна сохраниться (возраст отрицательный)
+        assert_eq!(removed, 0);
+        assert_eq!(owners.owner(&key), Some(1111));
     }
 }
