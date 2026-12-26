@@ -7,6 +7,9 @@ mod udp_diagnostics;
 #[cfg(test)]
 mod reorder;
 
+#[cfg(test)]
+mod target_pids;
+
 mod capture;
 mod etw;
 mod interfaces;
