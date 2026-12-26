@@ -13,7 +13,6 @@ const TCP_FLAG_RST: u8 = 0x04;
 const TCP_FLAG_ACK: u8 = 0x10;
 
 /// Время жизни попытки в TCP-диагностике в микросекундах
-#[cfg(test)]
 const TCP_PRUNE_TTL_US: u64 = 120_000_000;
 
 /// Кандидат на TCP-соединение без ответа
@@ -144,7 +143,6 @@ impl TcpDiagnostics {
 
     /// Удаляет попытки, чья последняя SYN была старше TTL.
     /// Возвращает число удалённых попыток.
-    #[cfg(test)]
     pub fn prune_expired(&mut self, now_us: u64) -> usize {
         let before = self.attempts.len();
         self.attempts
@@ -155,7 +153,6 @@ impl TcpDiagnostics {
     /// Удаляет все попытки указанного PID и освобождает ёмкость.
     /// Возвращает количество удалённых попыток.
     /// PID=0 не удаляет попытки, записи остальных PID сохраняются.
-    #[cfg(test)]
     pub fn remove_pid(&mut self, pid: u32) -> usize {
         if pid == 0 {
             return 0;

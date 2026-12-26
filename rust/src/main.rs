@@ -4,22 +4,19 @@ mod ownership;
 mod tcp_diagnostics;
 mod udp_diagnostics;
 
-#[cfg(test)]
 mod reorder;
 
-#[cfg(test)]
 mod target_pids;
 
-#[cfg(test)]
 mod monitor_core;
 
-#[cfg(test)]
 mod monitor_pipeline;
 
 mod capture;
 mod etw;
 mod interfaces;
 mod live_capture;
+mod live_monitor;
 mod network;
 mod processes;
 mod recording;
@@ -203,6 +200,26 @@ fn main() -> ExitCode {
             }
         }
 
+        [arg, ip, exe, seconds] if arg == "--monitor" => match ip.parse::<std::net::Ipv4Addr>() {
+            Ok(local_ip) => match run_monitor(local_ip, exe, seconds) {
+                Ok(complete) => {
+                    if complete {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(error) => {
+                    eprintln!("Monitor error: {error}");
+                    ExitCode::FAILURE
+                }
+            },
+            Err(error) => {
+                eprintln!("Invalid IPv4 address: {error}");
+                ExitCode::FAILURE
+            }
+        },
+
         [arg, file] if arg == "--replay" => match run_replay(file) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -213,7 +230,7 @@ fn main() -> ExitCode {
 
         _ => {
             eprintln!(
-                "Usage: game-net-check [--interfaces] [--processes] [--capture IPv4] [--etw [IPv4]] [--etw-callback IPv4] [--capture-batch IPv4] [--correlate IPv4 EXE] [--record IPv4 EXE SECONDS FILE] [--replay FILE]"
+                "Usage: game-net-check [--interfaces] [--processes] [--capture IPv4] [--etw [IPv4]] [--etw-callback IPv4] [--capture-batch IPv4] [--correlate IPv4 EXE] [--record IPv4 EXE SECONDS FILE] [--monitor IPv4 EXE SECONDS] [--replay FILE]"
             );
             ExitCode::FAILURE
         }
@@ -512,6 +529,51 @@ fn run_record(
     }
 
     Ok(!incomplete)
+}
+
+/// Запускает непрерывный мониторинг трафика для local_ip и целевого EXE;
+/// возвращает true, если результат полный
+fn run_monitor(local_ip: std::net::Ipv4Addr, exe: &str, seconds: &str) -> Result<bool, String> {
+    let duration_secs: u64 = seconds
+        .parse()
+        .map_err(|_| format!("Invalid duration: {seconds}"))?;
+    if !(1..=60).contains(&duration_secs) {
+        return Err(format!(
+            "Duration must be between 1 and 60 seconds: {seconds}"
+        ));
+    }
+
+    println!("Monitoring traffic for {local_ip}...");
+    println!("Duration: {duration_secs} seconds");
+
+    let result = live_monitor::run_live_monitor(
+        local_ip,
+        exe,
+        Some(std::time::Duration::from_secs(duration_secs)),
+    )?;
+
+    if let Some(stats) = &result.capture_stats {
+        println!("Interface: {}", stats.interface_name);
+        println!("Packets: {}", stats.packets);
+        println!("Bytes: {}", stats.bytes);
+        println!("Datalink: {}", stats.datalink);
+        println!("TCP outbound: {}", stats.tcp_outbound);
+        println!("TCP inbound: {}", stats.tcp_inbound);
+        println!("UDP outbound: {}", stats.udp_outbound);
+        println!("UDP inbound: {}", stats.udp_inbound);
+        println!("Skipped: {}", stats.skipped);
+    }
+
+    let complete = result.snapshot.monitor.complete
+        && result.dropped_etw == 0
+        && result.dropped_packets == 0
+        && result.etw_error.is_none()
+        && result.capture_error.is_none();
+    if !complete {
+        eprintln!("Incomplete monitoring: see counters above");
+    }
+
+    Ok(complete)
 }
 
 /// Формирует список PID через запятую

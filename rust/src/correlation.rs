@@ -52,7 +52,6 @@ impl Correlator {
     /// Делегирует удаление в FlowOwners::remove_pid().
     /// Возвращает количество удалённых записей.
     /// PID=0 не удаляет записи.
-    #[cfg(test)]
     pub fn remove_pid(&mut self, pid: u32) -> usize {
         self.owners.remove_pid(pid)
     }

@@ -72,7 +72,6 @@ impl MonitorCore {
     /// Состояние неизменившихся PID, общие счётчики и признаки потерь
     /// сохраняются. Пустой набор допустим. После обновления учитывается
     /// только новый набор PID.
-    #[cfg(test)]
     pub fn update_target_pids(&mut self, new_target_pids: HashSet<u32>) {
         let new_pids: HashSet<u32> = new_target_pids
             .into_iter()

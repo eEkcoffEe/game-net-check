@@ -245,7 +245,6 @@ impl UdpDiagnostics {
 
     /// Удаляет состояния без активности UDP_STATE_TTL_US от last_seen_us.
     /// Возвращает число удалённых состояний.
-    #[cfg(test)]
     pub fn prune_expired(&mut self, now_us: u64) -> usize {
         let before = self.states.len();
         self.states
@@ -256,7 +255,6 @@ impl UdpDiagnostics {
     /// Удаляет все состояния указанного PID и освобождает ёмкость.
     /// Возвращает количество удалённых состояний.
     /// PID=0 не удаляет состояния, записи остальных PID сохраняются.
-    #[cfg(test)]
     pub fn remove_pid(&mut self, pid: u32) -> usize {
         if pid == 0 {
             return 0;
@@ -269,7 +267,6 @@ impl UdpDiagnostics {
 }
 
 /// TTL состояний для очистки по последней активности
-#[cfg(test)]
 const UDP_STATE_TTL_US: u64 = 120_000_000;
 
 /// Ищет UDP-потоки, в которых ответы целевого PID прекратились,
