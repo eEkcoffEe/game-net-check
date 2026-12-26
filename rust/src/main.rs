@@ -191,9 +191,17 @@ fn main() -> ExitCode {
             }
         }
 
+        [arg, file] if arg == "--replay" => match run_replay(file) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("Replay error: {error}");
+                ExitCode::FAILURE
+            }
+        },
+
         _ => {
             eprintln!(
-                "Usage: game-net-check [--interfaces] [--processes] [--capture IPv4] [--etw [IPv4]] [--etw-callback IPv4] [--capture-batch IPv4] [--correlate IPv4 EXE] [--record IPv4 EXE SECONDS FILE]"
+                "Usage: game-net-check [--interfaces] [--processes] [--capture IPv4] [--etw [IPv4]] [--etw-callback IPv4] [--capture-batch IPv4] [--correlate IPv4 EXE] [--record IPv4 EXE SECONDS FILE] [--replay FILE]"
             );
             ExitCode::FAILURE
         }
@@ -225,14 +233,64 @@ fn run_correlation(local_ip: std::net::Ipv4Addr, exe: &str) -> Result<(), String
     let batch = live_capture::collect_batch(local_ip, std::time::Duration::from_secs(10))
         .map_err(|error| format!("Capture batch error: {error}"))?;
 
-    let etw_collected = batch.etw_events.len();
-    let packets_collected = batch.packets.len();
-
     if batch.dropped_etw > 0 || batch.dropped_packets > 0 {
         println!("ETW events dropped: {}", batch.dropped_etw);
         println!("Npcap packets dropped: {}", batch.dropped_packets);
         return Err("Incomplete capture: some events were dropped".to_string());
     }
+
+    analyze_batch(batch, exe, &target_pids);
+
+    Ok(())
+}
+
+/// Максимальный размер файла диагностического захвата (128 МиБ)
+const MAX_RECORDING_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Анализирует ранее сохранённый диагностический захват из файла.
+/// Не запускает ETW, Npcap и поиск текущих процессов; использует
+/// сохранённые target_process и target_pids
+fn run_replay(file: &str) -> Result<(), String> {
+    use std::collections::HashSet;
+
+    let metadata =
+        std::fs::metadata(file).map_err(|error| format!("Recording file error: {error}"))?;
+    if metadata.len() > MAX_RECORDING_BYTES {
+        return Err(format!(
+            "Recording file too large: {} bytes, maximum {} bytes",
+            metadata.len(),
+            MAX_RECORDING_BYTES
+        ));
+    }
+
+    let input =
+        std::fs::File::open(file).map_err(|error| format!("Recording file error: {error}"))?;
+    let mut reader = std::io::BufReader::new(input);
+    let recording = recording::read_recording(&mut reader)?;
+
+    if recording.batch.dropped_etw > 0 || recording.batch.dropped_packets > 0 {
+        return Err(format!(
+            "Incomplete recording: ETW events dropped: {}, Npcap packets dropped: {}",
+            recording.batch.dropped_etw, recording.batch.dropped_packets
+        ));
+    }
+
+    let target_pids: HashSet<u32> = recording.target_pids.iter().copied().collect();
+    analyze_batch(recording.batch, &recording.target_process, &target_pids);
+
+    Ok(())
+}
+
+/// Анализирует собранный батч: коррелирует пакеты с событиями ETW,
+/// собирает статистику потоков, TCP- и UDP-кандидаты для целевых PID
+/// и выводит результаты
+fn analyze_batch(
+    batch: live_capture::CapturedBatch,
+    target_process: &str,
+    target_pids: &std::collections::HashSet<u32>,
+) {
+    let etw_collected = batch.etw_events.len();
+    let packets_collected = batch.packets.len();
 
     let mut events: Vec<correlation::CorrelationEvent> =
         Vec::with_capacity(etw_collected + packets_collected);
@@ -267,7 +325,7 @@ fn run_correlation(local_ip: std::net::Ipv4Addr, exe: &str) -> Result<(), String
         }
     }
 
-    let mut flows = flow_stats::aggregate_flows(&correlated, &target_pids);
+    let mut flows = flow_stats::aggregate_flows(&correlated, target_pids);
 
     // Максимальный capture_time_us всех захваченных коррелированных пакетов,
     // включая нецелевые; если пакетов нет — 0
@@ -276,11 +334,11 @@ fn run_correlation(local_ip: std::net::Ipv4Addr, exe: &str) -> Result<(), String
         .map(|(packet, _)| packet.capture_time_us)
         .max()
         .unwrap_or(0);
-    let tcp_candidates = tcp_diagnostics::detect_tcp_candidates(&correlated, &target_pids, now_us);
-    let udp_candidates = udp_diagnostics::detect_udp_candidates(&correlated, &target_pids);
+    let tcp_candidates = tcp_diagnostics::detect_tcp_candidates(&correlated, target_pids, now_us);
+    let udp_candidates = udp_diagnostics::detect_udp_candidates(&correlated, target_pids);
 
-    println!("Target process: {exe}");
-    let mut target_pids_sorted: Vec<u32> = target_pids.into_iter().collect();
+    println!("Target process: {target_process}");
+    let mut target_pids_sorted: Vec<u32> = target_pids.iter().copied().collect();
     target_pids_sorted.sort_unstable();
     let pid_list: Vec<String> = target_pids_sorted
         .iter()
@@ -358,8 +416,6 @@ fn run_correlation(local_ip: std::net::Ipv4Addr, exe: &str) -> Result<(), String
             severity
         );
     }
-
-    Ok(())
 }
 
 /// Записывает диагностический захват в файл; возвращает true, если захват полный
