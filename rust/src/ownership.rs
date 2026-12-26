@@ -71,7 +71,7 @@ impl FlowOwners {
     /// Возвращает Some(PID), только если:
     /// 1. Ключ существует в HashMap
     /// 2. PID не равен 0
-    /// 3. capture_time_us не больше timestamp записи
+    /// 3. capture_time_us не меньше timestamp записи
     /// 4. Возраст записи (capture_time_us - timestamp) меньше FLOW_OWNER_TTL_US
     pub fn owner_at(&self, key: &FlowKey, capture_time_us: u64) -> Option<u32> {
         let &(pid, timestamp) = self.owners.get(key)?;
