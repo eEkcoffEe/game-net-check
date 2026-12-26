@@ -1,8 +1,23 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::correlation::CorrelationEvent;
 use crate::monitor_core::{MonitorCore, MonitorSnapshot};
 use crate::reorder::{ReorderBuffer, ReorderError};
+
+const MAX_PENDING_PID_UPDATES: usize = 64;
+
+/// Локальные приоритеты обработки: обновление целевых PID
+/// выполняется раньше событий с той же временной меткой.
+const UPDATE_PRIORITY: u8 = 0;
+const ETW_PRIORITY: u8 = 1;
+const PACKET_PRIORITY: u8 = 2;
+
+/// Элемент отложенной обработки: обновление целевых PID
+/// или событие переупорядоченного буфера.
+enum PipelineItem {
+    Update(HashSet<u32>),
+    Event(CorrelationEvent),
+}
 
 pub struct PipelineSnapshot {
     pub monitor: MonitorSnapshot,
@@ -16,6 +31,8 @@ pub struct PipelineSnapshot {
 pub struct MonitorPipeline {
     core: MonitorCore,
     buffer: ReorderBuffer,
+    pending_updates: BTreeMap<(u64, u64), HashSet<u32>>,
+    update_sequence: u64,
     late_events: u64,
     buffer_full_events: u64,
 }
@@ -30,6 +47,8 @@ impl MonitorPipeline {
         Self {
             core: MonitorCore::new(target_pids, max_flows),
             buffer: ReorderBuffer::new(delay_us, max_events),
+            pending_updates: BTreeMap::new(),
+            update_sequence: 0,
             late_events: 0,
             buffer_full_events: 0,
         }
@@ -52,22 +71,100 @@ impl MonitorPipeline {
         result
     }
 
-    /// Обрабатывает события, для которых истекла задержка.
+    /// Отложенно обновляет целевые PID для последующей
+    /// хронологически упорядоченной обработки.
+    pub fn push_target_pids(
+        &mut self,
+        timestamp: u64,
+        target_pids: HashSet<u32>,
+    ) -> Result<(), ReorderError> {
+        if self
+            .buffer
+            .watermark_us()
+            .is_some_and(|watermark| timestamp <= watermark)
+        {
+            self.late_events += 1;
+            return Err(ReorderError::LateEvent);
+        }
+
+        if self.pending_updates.len() >= MAX_PENDING_PID_UPDATES {
+            self.buffer_full_events += 1;
+            return Err(ReorderError::BufferFull);
+        }
+
+        self.pending_updates
+            .insert((timestamp, self.update_sequence), target_pids);
+        self.update_sequence += 1;
+
+        Ok(())
+    }
+
+    /// Забирает обновления целевых PID с временной меткой
+    /// не позже безопасной временной границы.
+    fn take_updates_upto(&mut self, watermark_us: u64) -> Vec<(u64, HashSet<u32>)> {
+        let mut updates = Vec::new();
+
+        while let Some((&(time_us, _), _)) = self.pending_updates.iter().next() {
+            if time_us > watermark_us {
+                break;
+            }
+
+            if let Some((_, target_pids)) = self.pending_updates.pop_first() {
+                updates.push((time_us, target_pids));
+            }
+        }
+
+        updates
+    }
+
+    /// Временная метка события переупорядоченного буфера.
+    fn event_time_us(event: &CorrelationEvent) -> u64 {
+        match event {
+            CorrelationEvent::Etw(etw) => etw.capture_time_us,
+            CorrelationEvent::Packet(packet) => packet.capture_time_us,
+        }
+    }
+
+    /// Обрабатывает обновления целевых PID и события,
+    /// для которых истекла задержка, в хронологическом порядке.
     pub fn advance_time(&mut self, now_us: u64) -> usize {
         let ready = self.buffer.drain_ready(now_us);
         let count = ready.len();
 
-        // Сначала обрабатываются все готовые события: только после
+        let Some(watermark) = self.buffer.watermark_us() else {
+            return count;
+        };
+
+        // Сначала обрабатываются все готовые события и обновления
+        // целевых PID до безопасной временной границы: только после
         // этого очистка привязана к безопасной временной границе,
         // а не к now_us — записи, которые ещё могут получить
         // поздние события, не удаляются.
-        for event in ready {
-            self.core.process_event(event);
+        let mut items: Vec<(u64, u8, PipelineItem)> = Vec::new();
+
+        for (time_us, target_pids) in self.take_updates_upto(watermark) {
+            items.push((time_us, UPDATE_PRIORITY, PipelineItem::Update(target_pids)));
         }
 
-        if let Some(watermark) = self.buffer.watermark_us() {
-            self.core.advance_time(watermark);
+        for event in ready {
+            let time_us = Self::event_time_us(&event);
+            let priority = match event {
+                CorrelationEvent::Etw(_) => ETW_PRIORITY,
+                CorrelationEvent::Packet(_) => PACKET_PRIORITY,
+            };
+            items.push((time_us, priority, PipelineItem::Event(event)));
         }
+
+        items.sort_by_key(|(time_us, priority, _)| (*time_us, *priority));
+
+        for (_, _, item) in items {
+            match item {
+                PipelineItem::Update(target_pids) => self.core.update_target_pids(target_pids),
+                PipelineItem::Event(event) => self.core.process_event(event),
+            }
+        }
+
+        self.core.advance_time(watermark);
 
         count
     }
@@ -93,14 +190,31 @@ impl MonitorPipeline {
             .watermark_us()
             .map_or(now_us, |watermark| watermark.max(now_us));
 
+        let mut items: Vec<(u64, u8, PipelineItem)> = Vec::new();
+
+        for ((time_us, _), target_pids) in self.pending_updates {
+            final_us = final_us.max(time_us);
+            items.push((time_us, UPDATE_PRIORITY, PipelineItem::Update(target_pids)));
+        }
+
         for event in self.buffer.drain_all() {
-            let time_us = match &event {
-                CorrelationEvent::Etw(etw) => etw.capture_time_us,
-                CorrelationEvent::Packet(packet) => packet.capture_time_us,
+            let time_us = Self::event_time_us(&event);
+            let priority = match event {
+                CorrelationEvent::Etw(_) => ETW_PRIORITY,
+                CorrelationEvent::Packet(_) => PACKET_PRIORITY,
             };
 
             final_us = final_us.max(time_us);
-            self.core.process_event(event);
+            items.push((time_us, priority, PipelineItem::Event(event)));
+        }
+
+        items.sort_by_key(|(time_us, priority, _)| (*time_us, *priority));
+
+        for (_, _, item) in items {
+            match item {
+                PipelineItem::Update(target_pids) => self.core.update_target_pids(target_pids),
+                PipelineItem::Event(event) => self.core.process_event(event),
+            }
         }
 
         // После завершения сборщиков поздние события невозможны,
@@ -155,9 +269,13 @@ mod tests {
     }
 
     fn etw(time: u64) -> CorrelationEvent {
+        etw_with_pid(time, 1111)
+    }
+
+    fn etw_with_pid(time: u64, pid: u32) -> CorrelationEvent {
         CorrelationEvent::Etw(EtwEvent {
             flow_key: key(),
-            pid: 1111,
+            pid,
             kind: EtwEventKind::Connect,
             size: 0,
             capture_time_us: time,
@@ -452,5 +570,108 @@ mod tests {
         assert_eq!(snapshot.monitor.flows.len(), 1);
         assert_eq!(snapshot.monitor.flows[0].pid, 1111);
         assert_eq!(snapshot.monitor.flows[0].outbound_packets, 2);
+    }
+
+    #[test]
+    fn test_pipeline_target_update_applies_in_chronological_order() {
+        let mut pipeline = MonitorPipeline::new(HashSet::from([1111]), 10, 50, 10);
+
+        pipeline.push(etw(100)).unwrap();
+        pipeline
+            .push(packet(100, Direction::Outbound, None))
+            .unwrap();
+        pipeline
+            .push_target_pids(200, HashSet::from([2222]))
+            .unwrap();
+        pipeline.push(etw_with_pid(250, 2222)).unwrap();
+        pipeline
+            .push(packet(250, Direction::Outbound, None))
+            .unwrap();
+
+        // Все 4 события готовы при cutoff 300; обновление
+        // целевых PID в возвращаемое количество не входит.
+        assert_eq!(pipeline.advance_time(350), 4);
+
+        let snapshot = pipeline.snapshot();
+        assert_eq!(snapshot.watermark_us, Some(300));
+        assert_eq!(snapshot.monitor.flows.len(), 1);
+        assert_eq!(snapshot.monitor.flows[0].pid, 2222);
+        assert_eq!(snapshot.monitor.target_outbound_packets, 2);
+        assert_eq!(snapshot.monitor.known_pid_packets, 2);
+    }
+
+    #[test]
+    fn test_pipeline_target_update_precedes_events_at_same_timestamp() {
+        let mut pipeline = MonitorPipeline::new(HashSet::new(), 10, 50, 10);
+
+        pipeline
+            .push_target_pids(100, HashSet::from([1111]))
+            .unwrap();
+        pipeline.push(etw(100)).unwrap();
+        pipeline
+            .push(packet(100, Direction::Outbound, None))
+            .unwrap();
+
+        assert_eq!(pipeline.advance_time(200), 2);
+
+        let snapshot = pipeline.snapshot();
+        assert_eq!(snapshot.watermark_us, Some(150));
+        assert_eq!(snapshot.monitor.target_outbound_packets, 1);
+        assert_eq!(snapshot.monitor.flows.len(), 1);
+        assert_eq!(snapshot.monitor.flows[0].pid, 1111);
+    }
+
+    #[test]
+    fn test_pipeline_target_update_late_and_limit() {
+        let mut pipeline = MonitorPipeline::new(HashSet::from([1111]), 10, 50, 10);
+
+        pipeline.push(etw(100)).unwrap();
+        assert_eq!(pipeline.advance_time(200), 1);
+        assert_eq!(pipeline.snapshot().watermark_us, Some(150));
+
+        // Обновление на уже обработанной границе — позднее.
+        assert_eq!(
+            pipeline.push_target_pids(150, HashSet::from([2222])),
+            Err(ReorderError::LateEvent)
+        );
+        assert_eq!(pipeline.snapshot().late_events, 1);
+
+        // Заполнение лимита отложенных обновлений.
+        for i in 0..64 {
+            pipeline
+                .push_target_pids(200 + i, HashSet::from([2222]))
+                .unwrap();
+        }
+
+        assert_eq!(
+            pipeline.push_target_pids(300, HashSet::from([2222])),
+            Err(ReorderError::BufferFull)
+        );
+        assert_eq!(pipeline.snapshot().buffer_full_events, 1);
+    }
+
+    #[test]
+    fn test_pipeline_finish_processes_pending_updates_in_order() {
+        let mut pipeline = MonitorPipeline::new(HashSet::new(), 10, 1_000, 10);
+
+        pipeline
+            .push_target_pids(100, HashSet::from([1111]))
+            .unwrap();
+        pipeline.push(etw(100)).unwrap();
+        pipeline
+            .push(packet(100, Direction::Outbound, None))
+            .unwrap();
+
+        // Задержка ещё не истекла: обновление и события отложены.
+        assert_eq!(pipeline.advance_time(500), 0);
+
+        let snapshot = pipeline.finish(200);
+
+        assert_eq!(snapshot.watermark_us, Some(200));
+        assert_eq!(snapshot.monitor.etw_events, 1);
+        assert_eq!(snapshot.monitor.target_outbound_packets, 1);
+        assert_eq!(snapshot.monitor.flows.len(), 1);
+        assert_eq!(snapshot.monitor.flows[0].pid, 1111);
+        assert!(snapshot.monitor.complete);
     }
 }
