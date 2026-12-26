@@ -1,6 +1,7 @@
 mod correlation;
 mod flow_stats;
 mod ownership;
+mod tcp_diagnostics;
 
 mod capture;
 mod etw;
@@ -243,6 +244,15 @@ fn run_correlation(local_ip: std::net::Ipv4Addr, exe: &str) -> Result<(), String
 
     let mut flows = flow_stats::aggregate_flows(&correlated, &target_pids);
 
+    // Максимальный capture_time_us всех захваченных коррелированных пакетов,
+    // включая нецелевые; если пакетов нет — 0
+    let now_us = correlated
+        .iter()
+        .map(|(packet, _)| packet.capture_time_us)
+        .max()
+        .unwrap_or(0);
+    let tcp_candidates = tcp_diagnostics::detect_tcp_candidates(&correlated, &target_pids, now_us);
+
     println!("Target process: {exe}");
     let mut target_pids_sorted: Vec<u32> = target_pids.into_iter().collect();
     target_pids_sorted.sort_unstable();
@@ -280,6 +290,22 @@ fn run_correlation(local_ip: std::net::Ipv4Addr, exe: &str) -> Result<(), String
             flow.inbound_packets,
             flow.outbound_bytes,
             flow.inbound_bytes
+        );
+    }
+
+    println!();
+    println!("TCP no-response candidates: {}", tcp_candidates.len());
+    println!();
+    println!("PID | Local port | Remote IP | Remote port | SYN count | Wait seconds");
+    for candidate in tcp_candidates.iter().take(20) {
+        println!(
+            "{} | {} | {} | {} | {} | {:.3}",
+            candidate.pid,
+            candidate.flow_key.local_port,
+            candidate.flow_key.remote_ip,
+            candidate.flow_key.remote_port,
+            candidate.syn_count,
+            candidate.wait_us as f64 / 1_000_000.0
         );
     }
 
