@@ -1,6 +1,8 @@
 use std::error::Error;
 use std::io;
 use std::net::Ipv4Addr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -171,6 +173,22 @@ fn parse_packet(
 pub fn capture_with_callback(
     local_ip: Ipv4Addr,
     duration: Duration,
+    callback: impl FnMut(PacketEvent),
+) -> Result<CaptureStats, Box<dyn Error>> {
+    capture_stoppable(
+        local_ip,
+        Some(duration),
+        Arc::new(AtomicBool::new(false)),
+        callback,
+    )
+}
+
+/// Непрерывный захват с внешней остановкой по сигналу `stop`
+/// и опциональной длительностью (`None` — без ограничения времени).
+pub fn capture_stoppable(
+    local_ip: Ipv4Addr,
+    duration: Option<Duration>,
+    stop: Arc<AtomicBool>,
     mut callback: impl FnMut(PacketEvent),
 ) -> Result<CaptureStats, Box<dyn Error>> {
     let mut devices = get_interfaces()?
@@ -226,7 +244,8 @@ pub fn capture_with_callback(
 
     let start = std::time::Instant::now();
 
-    while start.elapsed() < duration {
+    // Останавливаемся по сигналу или по истечении длительности (если задана).
+    while !stop.load(Ordering::Relaxed) && duration.is_none_or(|limit| start.elapsed() < limit) {
         match capture.next_packet() {
             Ok(packet) => {
                 stats.packets += 1;

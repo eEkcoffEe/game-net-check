@@ -1,8 +1,8 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ferrisetw::EventRecord;
 
@@ -210,6 +210,22 @@ pub fn probe_with_callback(
     duration: Duration,
     callback: Option<EtwCallback>,
 ) -> Result<(), TraceError> {
+    probe_stoppable(
+        local_ip,
+        Some(duration),
+        Arc::new(AtomicBool::new(false)),
+        callback,
+    )
+}
+
+/// Непрерывный мониторинг с внешней остановкой по сигналу `stop`
+/// и опциональной длительностью (`None` — без ограничения времени).
+pub fn probe_stoppable(
+    local_ip: Option<Ipv4Addr>,
+    duration: Option<Duration>,
+    stop: Arc<AtomicBool>,
+    callback: Option<EtwCallback>,
+) -> Result<(), TraceError> {
     let tcp = Arc::new(Counters::default());
     let udp = Arc::new(Counters::default());
 
@@ -247,15 +263,61 @@ pub fn probe_with_callback(
             .map_err(|e| TraceError(format!("ETW processing failed: {e:?}")))
     });
 
-    thread::sleep(duration);
+    // Ожидание с периодической проверкой сигнала остановки,
+    // без длительного блокирующего сна.
+    const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+    let start = Instant::now();
+
+    // Штатная остановка: по сигналу или по истечении длительности.
+    let mut stopped = false;
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            stopped = true;
+            break;
+        }
+
+        // Преждевременное завершение рабочего потока: выйти из ожидания
+        // и не допускать бесконечного ожидания.
+        if worker.is_finished() {
+            break;
+        }
+
+        let wait = match duration {
+            Some(limit) => {
+                let elapsed = start.elapsed();
+
+                if elapsed >= limit {
+                    stopped = true;
+                    break;
+                }
+
+                POLL_INTERVAL.min(limit - elapsed)
+            }
+            None => POLL_INTERVAL,
+        };
+
+        thread::sleep(wait);
+    }
 
     trace
         .stop()
         .map_err(|e| TraceError(format!("ETW stop failed: {e:?}")))?;
 
-    worker
+    let result = worker
         .join()
-        .map_err(|_| TraceError("ETW worker panic".into()))??;
+        .map_err(|_| TraceError("ETW worker panic".into()))?;
+
+    if !stopped {
+        // Рабочий поток завершился до штатной остановки: это ошибка,
+        // даже если он вернул Ok; ошибки обработки не скрываем.
+        result?;
+
+        return Err(TraceError("ETW worker terminated early".into()));
+    }
+
+    result?;
 
     print_stats(protocol_to_name(Protocol::Tcp), &tcp, &[10, 11, 12, 13]);
     print_stats(protocol_to_name(Protocol::Udp), &udp, &[10, 11]);
