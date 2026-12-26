@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::network::{Direction, FlowKey, PacketEvent};
 
 /// Статистика по одному соединению (FlowKey) одного процесса (PID)
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct FlowStats {
     pub pid: u32,
     pub flow_key: FlowKey,
@@ -53,30 +53,69 @@ impl FlowStats {
     }
 }
 
-/// Агрегирует коррелированные пакеты по соединениям целевых PID.
+/// Накопительная статистика по соединениям для непрерывного мониторинга.
 ///
-/// Ключом агрегации является пара (PID, FlowKey), поэтому соединения
-/// разных PID никогда не смешиваются. Пакеты с неизвестным PID и PID,
-/// не входящего в target_pids, игнорируются.
+/// Ключом является пара (PID, FlowKey). Пакеты с неизвестным PID и PID,
+/// не входящим в target_pids, игнорируются и не занимают ёмкость.
+/// При достижении max_flows создание новых потоков запрещено,
+/// но уже существующие потоки продолжают обновляться.
+pub struct FlowStatsAccumulator {
+    max_flows: usize,
+    flows: HashMap<(u32, FlowKey), FlowStats>,
+}
+
+impl FlowStatsAccumulator {
+    pub fn new(max_flows: usize) -> Self {
+        Self {
+            max_flows,
+            flows: HashMap::new(),
+        }
+    }
+
+    /// Учитывает один пакет. Возвращает false только при отказе из-за лимита,
+    /// иначе true (включая случаи, когда пакет проигнорирован).
+    pub fn observe(
+        &mut self,
+        packet: &PacketEvent,
+        pid: Option<u32>,
+        target_pids: &HashSet<u32>,
+    ) -> bool {
+        let pid = match pid {
+            Some(pid) if target_pids.contains(&pid) => pid,
+            _ => return true,
+        };
+
+        let key = (pid, packet.flow_key);
+        if !self.flows.contains_key(&key) && self.flows.len() >= self.max_flows {
+            return false;
+        }
+
+        let entry = self
+            .flows
+            .entry(key)
+            .or_insert_with(|| FlowStats::new(pid, packet.flow_key));
+        entry.record(packet);
+        true
+    }
+
+    /// Текущая статистика без сброса накопленных данных
+    pub fn snapshot(&self) -> Vec<FlowStats> {
+        self.flows.values().cloned().collect()
+    }
+}
+
+/// Агрегирует коррелированные пакеты по соединениям целевых PID.
 pub fn aggregate_flows(
     correlated: &[(PacketEvent, Option<u32>)],
     target_pids: &HashSet<u32>,
 ) -> Vec<FlowStats> {
-    let mut map: HashMap<(u32, FlowKey), FlowStats> = HashMap::new();
+    let mut accumulator = FlowStatsAccumulator::new(correlated.len());
 
     for (packet, pid) in correlated {
-        let pid = match pid {
-            Some(pid) if target_pids.contains(pid) => *pid,
-            _ => continue,
-        };
-
-        let entry = map
-            .entry((pid, packet.flow_key))
-            .or_insert_with(|| FlowStats::new(pid, packet.flow_key));
-        entry.record(packet);
+        accumulator.observe(packet, *pid, target_pids);
     }
 
-    map.into_values().collect()
+    accumulator.snapshot()
 }
 
 #[cfg(test)]
@@ -183,5 +222,107 @@ mod tests {
         assert_eq!(flow_2222.outbound_bytes, 700);
         assert_eq!(flow_2222.inbound_bytes, 0);
         assert_eq!(flow_2222.last_inbound_us, None);
+    }
+
+    #[test]
+    fn test_incremental_flow_stats() {
+        let target_pids: HashSet<u32> = [1111].into_iter().collect();
+        let mut accumulator = FlowStatsAccumulator::new(10);
+
+        assert!(accumulator.observe(
+            &PacketEvent::new(key(8080), Direction::Outbound, 100, 500, 460, None),
+            Some(1111),
+            &target_pids,
+        ));
+        assert!(accumulator.observe(
+            &PacketEvent::new(key(8080), Direction::Inbound, 300, 1500, 1460, None),
+            Some(1111),
+            &target_pids,
+        ));
+
+        let snapshot = accumulator.snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].outbound_packets, 1);
+        assert_eq!(snapshot[0].inbound_packets, 1);
+        assert_eq!(snapshot[0].outbound_bytes, 500);
+        assert_eq!(snapshot[0].inbound_bytes, 1500);
+
+        // Повторный snapshot не сбрасывает накопленную статистику
+        let snapshot_again = accumulator.snapshot();
+        assert_eq!(snapshot_again.len(), 1);
+        assert_eq!(snapshot_again[0].outbound_packets, 1);
+        assert_eq!(snapshot_again[0].inbound_packets, 1);
+
+        assert!(accumulator.observe(
+            &PacketEvent::new(key(8080), Direction::Outbound, 500, 70, 30, None),
+            Some(1111),
+            &target_pids,
+        ));
+        let final_snapshot = accumulator.snapshot();
+        assert_eq!(final_snapshot[0].outbound_packets, 2);
+        assert_eq!(final_snapshot[0].outbound_bytes, 570);
+        assert_eq!(final_snapshot[0].last_outbound_us, Some(500));
+    }
+
+    #[test]
+    fn test_ignored_packets_do_not_consume_capacity() {
+        let target_pids: HashSet<u32> = [1111].into_iter().collect();
+        let mut accumulator = FlowStatsAccumulator::new(1);
+
+        // Неизвестный и нецелевой PID игнорируются и не занимают ёмкость
+        assert!(accumulator.observe(
+            &PacketEvent::new(key(8080), Direction::Outbound, 100, 500, 460, None),
+            None,
+            &target_pids,
+        ));
+        assert!(accumulator.observe(
+            &PacketEvent::new(key(8080), Direction::Outbound, 200, 600, 560, None),
+            Some(2222),
+            &target_pids,
+        ));
+        assert!(accumulator.snapshot().is_empty());
+
+        // Целевой поток всё ещё может быть создан
+        assert!(accumulator.observe(
+            &PacketEvent::new(key(8080), Direction::Outbound, 300, 700, 660, None),
+            Some(1111),
+            &target_pids,
+        ));
+        let snapshot = accumulator.snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].pid, 1111);
+        assert_eq!(snapshot[0].outbound_packets, 1);
+    }
+
+    #[test]
+    fn test_flow_capacity_limit() {
+        let target_pids: HashSet<u32> = [1111].into_iter().collect();
+        let mut accumulator = FlowStatsAccumulator::new(1);
+
+        assert!(accumulator.observe(
+            &PacketEvent::new(key(8080), Direction::Outbound, 100, 500, 460, None),
+            Some(1111),
+            &target_pids,
+        ));
+
+        // Новый поток отклоняется при переполнении
+        assert!(!accumulator.observe(
+            &PacketEvent::new(key(9090), Direction::Outbound, 200, 600, 560, None),
+            Some(1111),
+            &target_pids,
+        ));
+
+        // Существующий поток продолжает обновляться
+        assert!(accumulator.observe(
+            &PacketEvent::new(key(8080), Direction::Outbound, 300, 700, 660, None),
+            Some(1111),
+            &target_pids,
+        ));
+
+        let snapshot = accumulator.snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].flow_key, key(8080));
+        assert_eq!(snapshot[0].outbound_packets, 2);
+        assert_eq!(snapshot[0].outbound_bytes, 1200);
     }
 }
