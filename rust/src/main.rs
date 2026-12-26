@@ -1,8 +1,5 @@
-#[cfg(test)]
-mod ownership;
-
-#[cfg(test)]
 mod correlation;
+mod ownership;
 
 mod capture;
 mod etw;
@@ -153,11 +150,111 @@ fn main() -> ExitCode {
             }
         },
 
+        [arg, ip, exe] if arg == "--correlate" => match ip.parse::<std::net::Ipv4Addr>() {
+            Ok(local_ip) => match run_correlation(local_ip, exe) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("Correlation error: {error}");
+                    ExitCode::FAILURE
+                }
+            },
+            Err(error) => {
+                eprintln!("Invalid IPv4 address: {error}");
+                ExitCode::FAILURE
+            }
+        },
+
         _ => {
             eprintln!(
-                "Usage: game-net-check [--interfaces] [--processes] [--capture IPv4] [--etw [IPv4]] [--etw-callback IPv4] [--capture-batch IPv4]"
+                "Usage: game-net-check [--interfaces] [--processes] [--capture IPv4] [--etw [IPv4]] [--etw-callback IPv4] [--capture-batch IPv4] [--correlate IPv4 EXE]"
             );
             ExitCode::FAILURE
         }
     }
+}
+
+/// Коррелирует пакеты Npcap с событиями ETW для процессов, имя которых
+/// соответствует EXE без учёта регистра
+fn run_correlation(local_ip: std::net::Ipv4Addr, exe: &str) -> Result<(), String> {
+    use std::collections::HashSet;
+
+    let processes = processes::get_processes()
+        .map_err(|error| format!("Process enumeration error: {error}"))?;
+
+    let mut target_pids: HashSet<u32> = HashSet::new();
+    for process in &processes {
+        if process.name.eq_ignore_ascii_case(exe) {
+            target_pids.insert(process.pid);
+        }
+    }
+
+    if target_pids.is_empty() {
+        return Err(format!("Process matching {exe} not found"));
+    }
+
+    println!("Capturing traffic for {local_ip}...");
+    println!("Duration: 10 seconds");
+
+    let batch = live_capture::collect_batch(local_ip, std::time::Duration::from_secs(10))
+        .map_err(|error| format!("Capture batch error: {error}"))?;
+
+    let etw_collected = batch.etw_events.len();
+    let packets_collected = batch.packets.len();
+
+    if batch.dropped_etw > 0 || batch.dropped_packets > 0 {
+        println!("ETW events dropped: {}", batch.dropped_etw);
+        println!("Npcap packets dropped: {}", batch.dropped_packets);
+        return Err("Incomplete capture: some events were dropped".to_string());
+    }
+
+    let mut events: Vec<correlation::CorrelationEvent> =
+        Vec::with_capacity(etw_collected + packets_collected);
+    for event in batch.etw_events {
+        events.push(correlation::CorrelationEvent::Etw(event));
+    }
+    for packet in batch.packets {
+        events.push(correlation::CorrelationEvent::Packet(packet));
+    }
+
+    let correlated = correlation::correlate_batch(events);
+
+    let mut known = 0usize;
+    let mut unknown = 0usize;
+    let mut target_packets = 0usize;
+    let mut target_outbound = 0usize;
+    let mut target_inbound = 0usize;
+
+    for (packet, pid) in &correlated {
+        match pid {
+            Some(pid) => {
+                known += 1;
+                if target_pids.contains(pid) {
+                    target_packets += 1;
+                    match packet.direction {
+                        network::Direction::Outbound => target_outbound += 1,
+                        network::Direction::Inbound => target_inbound += 1,
+                    }
+                }
+            }
+            None => unknown += 1,
+        }
+    }
+
+    println!("Target process: {exe}");
+    let mut target_pids_sorted: Vec<u32> = target_pids.into_iter().collect();
+    target_pids_sorted.sort_unstable();
+    let pid_list: Vec<String> = target_pids_sorted
+        .iter()
+        .map(|pid| pid.to_string())
+        .collect();
+    println!("Target PIDs: {}", pid_list.join(", "));
+    println!("ETW events collected: {etw_collected}");
+    println!("Npcap packets collected: {packets_collected}");
+    println!("Packets with known PID: {known}");
+    println!("Packets with unknown PID: {unknown}");
+    println!("Target process packets: {target_packets}");
+    println!("Target outbound packets: {target_outbound}");
+    println!("Target inbound packets: {target_inbound}");
+
+    Ok(())
 }
