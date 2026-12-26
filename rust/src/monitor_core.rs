@@ -64,6 +64,34 @@ impl MonitorCore {
         }
     }
 
+    /// Динамически обновляет набор целевых PID.
+    ///
+    /// PID=0 исключается из набора. Для добавленных и удалённых PID
+    /// накопленные данные очищаются во всех четырёх накопителях:
+    /// Correlator, FlowStatsAccumulator, TcpDiagnostics, UdpDiagnostics.
+    /// Состояние неизменившихся PID, общие счётчики и признаки потерь
+    /// сохраняются. Пустой набор допустим. После обновления учитывается
+    /// только новый набор PID.
+    #[cfg(test)]
+    pub fn update_target_pids(&mut self, new_target_pids: HashSet<u32>) {
+        let new_pids: HashSet<u32> = new_target_pids
+            .into_iter()
+            .filter(|pid| *pid != 0)
+            .collect();
+
+        let removed: HashSet<u32> = self.target_pids.difference(&new_pids).copied().collect();
+        let added: HashSet<u32> = new_pids.difference(&self.target_pids).copied().collect();
+
+        for pid in removed.union(&added) {
+            self.correlator.remove_pid(*pid);
+            self.flows.remove_pid(*pid);
+            self.tcp.remove_pid(*pid);
+            self.udp.remove_pid(*pid);
+        }
+
+        self.target_pids = new_pids;
+    }
+
     /// Обрабатывает очередное событие в хронологическом порядке.
     ///
     /// Перед обработкой выполняет периодическую очистку
@@ -444,5 +472,141 @@ mod tests {
         assert_eq!(after.flows[0].flow_key, second);
         // Признак потери не сбрасывается очисткой.
         assert_eq!(after.flow_limit_rejections, 1);
+    }
+
+    #[test]
+    fn test_update_target_pids_removed_pid_clears_data_and_keeps_other() {
+        let mut core = MonitorCore::new(HashSet::from([1111, 2222]), 10);
+        let first = key(Protocol::Tcp, 10000);
+        let second = key(Protocol::Tcp, 10001);
+
+        // Оба PID целевые: данные накапливаются во всех накопителях.
+        etw(&mut core, first, 1111, EtwEventKind::Connect, 1_000_000);
+        packet(&mut core, first, Direction::Outbound, 1_000_000, Some(0x02));
+        packet(&mut core, first, Direction::Outbound, 1_000_001, Some(0x02));
+        etw(&mut core, second, 2222, EtwEventKind::Connect, 2_000_000);
+        packet(&mut core, second, Direction::Inbound, 2_000_000, None);
+
+        let before = core.snapshot(6_000_000);
+        assert_eq!(before.flows.len(), 2);
+        assert_eq!(before.tcp_candidates.len(), 1);
+
+        // Удаление 1111 очищает его данные, состояние 2222 сохраняется.
+        core.update_target_pids(HashSet::from([2222]));
+
+        let after = core.snapshot(6_000_000);
+        assert_eq!(after.flows.len(), 1);
+        assert_eq!(after.flows[0].pid, 2222);
+        assert_eq!(after.flows[0].flow_key, second);
+        assert_eq!(after.flows[0].inbound_packets, 1);
+        // Попытка TCP удалённого PID также очищена.
+        assert!(after.tcp_candidates.is_empty());
+
+        // Общие счётчики и признаки потерь не сброшены.
+        assert_eq!(after.etw_events, 2);
+        assert_eq!(after.total_packets, 3);
+        assert_eq!(after.known_pid_packets, 3);
+        assert_eq!(after.target_outbound_packets, 2);
+        assert_eq!(after.flow_limit_rejections, 0);
+        assert!(after.complete);
+    }
+
+    #[test]
+    fn test_update_target_pids_added_pid_does_not_inherit_old_owner() {
+        let mut core = MonitorCore::new(HashSet::from([1111]), 10);
+        let flow = key(Protocol::Tcp, 10000);
+
+        // 2222 ещё не целевой: пакет получает известный PID,
+        // но не учитывается как целевой.
+        etw(&mut core, flow, 2222, EtwEventKind::Connect, 1_000_000);
+        packet(&mut core, flow, Direction::Outbound, 2_000_000, None);
+
+        let before = core.snapshot(6_000_000);
+        assert_eq!(before.known_pid_packets, 1);
+        assert_eq!(before.unknown_pid_packets, 0);
+        assert_eq!(before.target_outbound_packets, 0);
+        assert!(before.flows.is_empty());
+
+        // Обновление набора: PID=0 исключается, 2222 становится целевым.
+        core.update_target_pids(HashSet::from([0, 1111, 2222]));
+
+        // Добавленный 2222 очищен из корреляции: пакет по старому
+        // соединению получает неизвестный PID.
+        packet(&mut core, flow, Direction::Outbound, 3_000_000, None);
+
+        let middle = core.snapshot(6_000_000);
+        assert_eq!(middle.unknown_pid_packets, 1);
+        assert_eq!(middle.total_packets, 2);
+        assert_eq!(middle.target_outbound_packets, 0);
+        assert!(middle.flows.is_empty());
+
+        // Новое ETW-событие восстанавливает корреляцию, статистика
+        // нового целевого процесса накапливается.
+        etw(&mut core, flow, 2222, EtwEventKind::Connect, 4_000_000);
+        packet(&mut core, flow, Direction::Outbound, 5_000_000, None);
+
+        let after = core.snapshot(6_000_000);
+        assert!(after.complete);
+        assert_eq!(after.etw_events, 2);
+        assert_eq!(after.total_packets, 3);
+        assert_eq!(after.known_pid_packets, 2);
+        assert_eq!(after.unknown_pid_packets, 1);
+        assert_eq!(after.target_outbound_packets, 1);
+        assert_eq!(after.target_inbound_packets, 0);
+
+        assert_eq!(after.flows.len(), 1);
+        assert_eq!(after.flows[0].pid, 2222);
+        assert_eq!(after.flows[0].flow_key, flow);
+        assert_eq!(after.flows[0].outbound_packets, 1);
+        assert_eq!(after.flows[0].outbound_bytes, 100);
+
+        assert!(after.tcp_candidates.is_empty());
+        assert!(after.udp_candidates.is_empty());
+        assert_eq!(after.flow_limit_rejections, 0);
+    }
+
+    #[test]
+    fn test_update_target_pids_unchanged_set_preserves_state() {
+        let mut core = MonitorCore::new(HashSet::from([1111]), 1);
+        let first = key(Protocol::Tcp, 10000);
+        let second = key(Protocol::Tcp, 10001);
+
+        etw(&mut core, first, 1111, EtwEventKind::Connect, 1_000_000);
+        packet(&mut core, first, Direction::Outbound, 1_000_000, Some(0x02));
+
+        // Второй поток отклоняется из-за лимита: признак потери установлен.
+        etw(&mut core, second, 1111, EtwEventKind::Connect, 6_000_000);
+        packet(
+            &mut core,
+            second,
+            Direction::Outbound,
+            6_000_000,
+            Some(0x02),
+        );
+
+        let before = core.snapshot(12_000_000);
+        assert!(!before.complete);
+        assert_eq!(before.flows.len(), 1);
+        assert_eq!(before.flows[0].outbound_packets, 1);
+        assert_eq!(before.flow_limit_rejections, 1);
+        assert_eq!(before.tcp_limit_rejections, 1);
+
+        // Обновление тем же набором: ничего не добавляется и не удаляется.
+        core.update_target_pids(HashSet::from([1111]));
+
+        let after = core.snapshot(12_000_000);
+        assert_eq!(after.flows.len(), 1);
+        assert_eq!(after.flows[0].pid, 1111);
+        assert_eq!(after.flows[0].flow_key, first);
+        assert_eq!(after.flows[0].outbound_packets, 1);
+        assert_eq!(after.flows[0].outbound_bytes, 100);
+        assert_eq!(after.etw_events, 2);
+        assert_eq!(after.total_packets, 2);
+        assert_eq!(after.known_pid_packets, 2);
+        // Статистика и признаки потерь сохранены.
+        assert_eq!(after.flow_limit_rejections, 1);
+        assert_eq!(after.tcp_limit_rejections, 1);
+        assert_eq!(after.udp_limit_rejections, 0);
+        assert!(!after.complete);
     }
 }
