@@ -125,7 +125,7 @@ fn network_provider(
                                     remote_ip,
                                     remote_port,
                                 }
-                            },
+                            }
                             None => {
                                 let count = counters.matched[index].fetch_add(1, Ordering::Relaxed);
                                 if count < 3 {

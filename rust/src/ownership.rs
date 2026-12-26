@@ -1,0 +1,499 @@
+use crate::network::{EtwEvent, EtwEventKind, FlowKey, Protocol};
+use std::collections::HashMap;
+
+/// Таблица владельцев сетевых соединений
+pub struct FlowOwners {
+    /// Карта ключ потока -> (владелец PID, последняя временная метка записи)
+    owners: HashMap<FlowKey, (u32, u64)>,
+}
+
+impl FlowOwners {
+    /// Создание пустой таблицы владельцев
+    pub fn new() -> Self {
+        Self {
+            owners: HashMap::new(),
+        }
+    }
+
+    /// Обработка события ETW
+    pub fn observe(&mut self, event: &EtwEvent) {
+        if event.pid == 0 {
+            return;
+        }
+
+        if event.kind == EtwEventKind::Connect && event.flow_key.protocol != Protocol::Tcp {
+            return;
+        }
+
+        let key = &event.flow_key;
+        let timestamp = event.capture_time_us;
+
+        if let Some((pid, last_ts)) = self.owners.get_mut(key) {
+            if timestamp < *last_ts {
+                return;
+            }
+
+            match event.kind {
+                EtwEventKind::Disconnect if *pid == event.pid => {
+                    *pid = 0;
+                    *last_ts = timestamp;
+                }
+                EtwEventKind::Disconnect => {}
+                EtwEventKind::Connect if timestamp > *last_ts => {
+                    *pid = event.pid;
+                    *last_ts = timestamp;
+                }
+                EtwEventKind::Connect | EtwEventKind::Send | EtwEventKind::Receive => {
+                    if *pid != event.pid {
+                        *pid = 0;
+                    }
+                    *last_ts = timestamp;
+                }
+            }
+        } else if event.kind != EtwEventKind::Disconnect {
+            self.owners.insert(*key, (event.pid, timestamp));
+        }
+    }
+
+    /// Получение PID владельца по ключу потока
+    pub fn owner(&self, key: &FlowKey) -> Option<u32> {
+        // Если есть запись с PID=0 — значит владелец неизвестен/сброшен, возвращаем None
+        self.owners
+            .get(key)
+            .and_then(|(pid, _ts)| if *pid != 0 { Some(*pid) } else { None })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_register_owner() {
+        let mut owners = FlowOwners::new();
+        let key = FlowKey {
+            protocol: Protocol::Tcp,
+            local_ip: std::net::Ipv4Addr::new(127, 0, 0, 1),
+            local_port: 8080,
+            remote_ip: std::net::Ipv4Addr::new(93, 184, 216, 34),
+            remote_port: 443,
+        };
+        let event = EtwEvent {
+            flow_key: key,
+            pid: 1234,
+            kind: EtwEventKind::Connect,
+            size: 64,
+            capture_time_us: 1_000_000,
+        };
+
+        owners.observe(&event);
+        assert_eq!(owners.owner(&key), Some(1234));
+    }
+
+    #[test]
+    fn test_different_flow_keys() {
+        let mut owners = FlowOwners::new();
+        let key1 = FlowKey {
+            protocol: Protocol::Tcp,
+            local_ip: std::net::Ipv4Addr::new(127, 0, 0, 1),
+            local_port: 8080,
+            remote_ip: std::net::Ipv4Addr::new(93, 184, 216, 34),
+            remote_port: 443,
+        };
+        let key2 = FlowKey {
+            protocol: Protocol::Tcp,
+            local_ip: std::net::Ipv4Addr::new(127, 0, 0, 1),
+            local_port: 8080,
+            remote_ip: std::net::Ipv4Addr::new(93, 184, 216, 35),
+            remote_port: 443,
+        };
+
+        let event1 = EtwEvent {
+            flow_key: key1,
+            pid: 1111,
+            kind: EtwEventKind::Connect,
+            size: 64,
+            capture_time_us: 1_000_000,
+        };
+
+        let event2 = EtwEvent {
+            flow_key: key2,
+            pid: 2222,
+            kind: EtwEventKind::Connect,
+            size: 64,
+            capture_time_us: 1_000_000,
+        };
+
+        owners.observe(&event1);
+        owners.observe(&event2);
+
+        assert_eq!(owners.owner(&key1), Some(1111));
+        assert_eq!(owners.owner(&key2), Some(2222));
+    }
+
+    #[test]
+    fn test_stale_event() {
+        let mut owners = FlowOwners::new();
+        let key = FlowKey {
+            protocol: Protocol::Tcp,
+            local_ip: std::net::Ipv4Addr::new(127, 0, 0, 1),
+            local_port: 8080,
+            remote_ip: std::net::Ipv4Addr::new(93, 184, 216, 34),
+            remote_port: 443,
+        };
+
+        // Сначала добавляем новое событие (устанавливаем метку)
+        let event_new = EtwEvent {
+            flow_key: key,
+            pid: 9999,
+            kind: EtwEventKind::Connect,
+            size: 64,
+            capture_time_us: 1_000_000, // Новая метка
+        };
+
+        owners.observe(&event_new);
+        assert_eq!(owners.owner(&key), Some(9999));
+
+        // Затем пробуем добавить старое событие — должно быть проигнорировано
+        let event_old = EtwEvent {
+            flow_key: key,
+            pid: 1234,
+            kind: EtwEventKind::Connect,
+            size: 64,
+            capture_time_us: 500_000, // Старая метка (< текущей)
+        };
+
+        owners.observe(&event_old);
+        assert_eq!(owners.owner(&key), Some(9999)); // Стало не должно измениться
+    }
+
+    #[test]
+    fn test_disconnect() {
+        let mut owners = FlowOwners::new();
+        let key = FlowKey {
+            protocol: Protocol::Tcp,
+            local_ip: std::net::Ipv4Addr::new(127, 0, 0, 1),
+            local_port: 8080,
+            remote_ip: std::net::Ipv4Addr::new(93, 184, 216, 34),
+            remote_port: 443,
+        };
+
+        let connect_event = EtwEvent {
+            flow_key: key,
+            pid: 1234,
+            kind: EtwEventKind::Connect,
+            size: 64,
+            capture_time_us: 1_000_000,
+        };
+
+        owners.observe(&connect_event);
+        assert_eq!(owners.owner(&key), Some(1234));
+
+        // Disconnect с тем же PID сбрасывает владельца и обновляет timestamp
+        let disconnect_event = EtwEvent {
+            flow_key: key,
+            pid: 1234, // Тот же PID что был у владельца
+            kind: EtwEventKind::Disconnect,
+            size: 0,
+            capture_time_us: 2_000_000,
+        };
+
+        owners.observe(&disconnect_event);
+        assert_eq!(owners.owner(&key), None);
+    }
+
+    #[test]
+    fn test_pid_conflict() {
+        let mut owners = FlowOwners::new();
+        let key = FlowKey {
+            protocol: Protocol::Tcp,
+            local_ip: std::net::Ipv4Addr::new(127, 0, 0, 1),
+            local_port: 8080,
+            remote_ip: std::net::Ipv4Addr::new(93, 184, 216, 34),
+            remote_port: 443,
+        };
+
+        // Первый Connect с PID=1111
+        let event1 = EtwEvent {
+            flow_key: key,
+            pid: 1111,
+            kind: EtwEventKind::Connect,
+            size: 64,
+            capture_time_us: 1_000_000,
+        };
+
+        owners.observe(&event1);
+        assert_eq!(owners.owner(&key), Some(1111));
+
+        // Второй Connect с другим PID на том же FlowKey и той же метке — конфликт
+        let event2 = EtwEvent {
+            flow_key: key,
+            pid: 2222,
+            kind: EtwEventKind::Connect,
+            size: 64,
+            capture_time_us: 1_000_000, // Та же метка — конфликт
+        };
+
+        owners.observe(&event2);
+        // При конфликте двух PID устанавливаем None (PID=0)
+        assert_eq!(owners.owner(&key), None);
+    }
+
+    #[test]
+    fn test_tcp_connect_new_owner() {
+        let mut owners = FlowOwners::new();
+        let key = FlowKey {
+            protocol: Protocol::Tcp,
+            local_ip: std::net::Ipv4Addr::new(127, 0, 0, 1),
+            local_port: 8080,
+            remote_ip: std::net::Ipv4Addr::new(93, 184, 216, 34),
+            remote_port: 443,
+        };
+
+        // Первый Connect устанавливает владельца
+        owners.observe(&EtwEvent {
+            flow_key: key,
+            pid: 1000,
+            kind: EtwEventKind::Connect,
+            size: 64,
+            capture_time_us: 1_000_000,
+        });
+
+        assert_eq!(owners.owner(&key), Some(1000));
+
+        // TCP Connect с более поздней меткой назначает нового владельца (перезаписывает)
+        owners.observe(&EtwEvent {
+            flow_key: key,
+            pid: 2000,
+            kind: EtwEventKind::Connect,
+            size: 64,
+            capture_time_us: 3_000_000, // Позже первого Connect
+        });
+
+        assert_eq!(owners.owner(&key), Some(2000));
+    }
+
+    #[test]
+    fn test_disconnect_different_pid() {
+        let mut owners = FlowOwners::new();
+        let key = FlowKey {
+            protocol: Protocol::Tcp,
+            local_ip: std::net::Ipv4Addr::new(127, 0, 0, 1),
+            local_port: 8080,
+            remote_ip: std::net::Ipv4Addr::new(93, 184, 216, 34),
+            remote_port: 443,
+        };
+
+        // Устанавливаем владельца с PID=1111
+        owners.observe(&EtwEvent {
+            flow_key: key,
+            pid: 1111,
+            kind: EtwEventKind::Connect,
+            size: 64,
+            capture_time_us: 1_000_000,
+        });
+
+        assert_eq!(owners.owner(&key), Some(1111));
+
+        // Disconnect от чужого PID (PID=9999) не должен сбрасывать владельца
+        owners.observe(&EtwEvent {
+            flow_key: key,
+            pid: 9999,
+            kind: EtwEventKind::Disconnect,
+            size: 0,
+            capture_time_us: 2_000_000,
+        });
+
+        assert_eq!(owners.owner(&key), Some(1111)); // Владелец остаётся
+    }
+
+    #[test]
+    fn test_stale_disconnect() {
+        let mut owners = FlowOwners::new();
+        let key = sample_key(Protocol::Tcp);
+        owners.observe(&event(key, 1111, EtwEventKind::Connect, 2_000_000));
+
+        owners.observe(&event(key, 1111, EtwEventKind::Disconnect, 1_000_000));
+
+        assert_eq!(owners.owner(&key), Some(1111));
+    }
+
+    #[test]
+    fn test_events_with_pid_zero() {
+        let mut owners = FlowOwners::new();
+        let key = FlowKey {
+            protocol: Protocol::Tcp,
+            local_ip: std::net::Ipv4Addr::new(127, 0, 0, 1),
+            local_port: 8080,
+            remote_ip: std::net::Ipv4Addr::new(93, 184, 216, 34),
+            remote_port: 443,
+        };
+
+        // События с PID=0 игнорируются независимо от типа события
+        owners.observe(&EtwEvent {
+            flow_key: key,
+            pid: 0,
+            kind: EtwEventKind::Connect,
+            size: 64,
+            capture_time_us: 1_000_000,
+        });
+
+        owners.observe(&EtwEvent {
+            flow_key: key,
+            pid: 0,
+            kind: EtwEventKind::Disconnect,
+            size: 0,
+            capture_time_us: 2_000_000,
+        });
+
+        owners.observe(&EtwEvent {
+            flow_key: key,
+            pid: 0,
+            kind: EtwEventKind::Send,
+            size: 64,
+            capture_time_us: 3_000_000,
+        });
+
+        // Владелец так и не был установлен (или был установлен ранее другим событием)
+        assert_eq!(owners.owner(&key), None);
+    }
+
+    #[test]
+    fn test_stale_send_after_disconnect() {
+        let mut owners = FlowOwners::new();
+        let key = FlowKey {
+            protocol: Protocol::Tcp,
+            local_ip: std::net::Ipv4Addr::new(127, 0, 0, 1),
+            local_port: 8080,
+            remote_ip: std::net::Ipv4Addr::new(93, 184, 216, 34),
+            remote_port: 443,
+        };
+
+        // Устанавливаем владельца с PID=1111
+        owners.observe(&EtwEvent {
+            flow_key: key,
+            pid: 1111,
+            kind: EtwEventKind::Connect,
+            size: 64,
+            capture_time_us: 1_000_000,
+        });
+
+        assert_eq!(owners.owner(&key), Some(1111));
+
+        // Disconnect с тем же PID сбрасывает владельца
+        owners.observe(&EtwEvent {
+            flow_key: key,
+            pid: 1111,
+            kind: EtwEventKind::Disconnect,
+            size: 0,
+            capture_time_us: 2_000_000,
+        });
+
+        assert_eq!(owners.owner(&key), None);
+
+        // Старый Send (с меткой < текущего Disconnect) должен быть игнорирован
+        owners.observe(&EtwEvent {
+            flow_key: key,
+            pid: 1111,
+            kind: EtwEventKind::Send,
+            size: 64,
+            capture_time_us: 1_500_000, // Между Connect и Disconnect
+        });
+
+        assert_eq!(owners.owner(&key), None); // Владелец всё ещё отсутствует
+    }
+
+    fn sample_key(protocol: Protocol) -> FlowKey {
+        FlowKey {
+            protocol,
+            local_ip: std::net::Ipv4Addr::new(192, 168, 10, 185),
+            local_port: 51000,
+            remote_ip: std::net::Ipv4Addr::new(203, 0, 113, 1),
+            remote_port: 443,
+        }
+    }
+
+    fn event(key: FlowKey, pid: u32, kind: EtwEventKind, time_us: u64) -> EtwEvent {
+        EtwEvent {
+            flow_key: key,
+            pid,
+            kind,
+            size: 0,
+            capture_time_us: time_us,
+        }
+    }
+
+    #[test]
+    fn test_send_registers_new_connection() {
+        let mut owners = FlowOwners::new();
+        let key = sample_key(Protocol::Udp);
+        owners.observe(&event(key, 1111, EtwEventKind::Send, 1_000_000));
+        assert_eq!(owners.owner(&key), Some(1111));
+    }
+
+    #[test]
+    fn test_receive_registers_new_connection() {
+        let mut owners = FlowOwners::new();
+        let key = sample_key(Protocol::Tcp);
+        owners.observe(&event(key, 1111, EtwEventKind::Receive, 1_000_000));
+        assert_eq!(owners.owner(&key), Some(1111));
+    }
+
+    #[test]
+    fn test_stale_send_from_different_pid_ignored() {
+        let mut owners = FlowOwners::new();
+        let key = sample_key(Protocol::Tcp);
+        owners.observe(&event(key, 1111, EtwEventKind::Connect, 2_000_000));
+        owners.observe(&event(key, 2222, EtwEventKind::Send, 1_000_000));
+        assert_eq!(owners.owner(&key), Some(1111));
+    }
+
+    #[test]
+    fn test_send_current_pid_updates_timestamp() {
+        let mut owners = FlowOwners::new();
+        let key = sample_key(Protocol::Tcp);
+        owners.observe(&event(key, 1111, EtwEventKind::Connect, 1_000_000));
+        owners.observe(&event(key, 1111, EtwEventKind::Send, 3_000_000));
+
+        // Отключение старше последнего Send не должно сбрасывать владельца.
+        owners.observe(&event(key, 1111, EtwEventKind::Disconnect, 2_000_000));
+        assert_eq!(owners.owner(&key), Some(1111));
+    }
+
+    #[test]
+    fn test_old_connect_after_disconnect_ignored() {
+        let mut owners = FlowOwners::new();
+        let key = sample_key(Protocol::Tcp);
+        owners.observe(&event(key, 1111, EtwEventKind::Connect, 1_000_000));
+        owners.observe(&event(key, 1111, EtwEventKind::Disconnect, 3_000_000));
+        owners.observe(&event(key, 2222, EtwEventKind::Connect, 2_000_000));
+        assert_eq!(owners.owner(&key), None);
+
+        // Даже совпадающая метка не является более новым Connect.
+        owners.observe(&event(key, 2222, EtwEventKind::Connect, 3_000_000));
+        assert_eq!(owners.owner(&key), None);
+
+        owners.observe(&event(key, 2222, EtwEventKind::Connect, 4_000_000));
+        assert_eq!(owners.owner(&key), Some(2222));
+    }
+
+    #[test]
+    fn test_send_receive_do_not_restore_owner_after_pid_conflict() {
+        let mut owners = FlowOwners::new();
+        let key = sample_key(Protocol::Tcp);
+        owners.observe(&event(key, 1111, EtwEventKind::Send, 1_000_000));
+        assert_eq!(owners.owner(&key), Some(1111));
+
+        owners.observe(&event(key, 2222, EtwEventKind::Receive, 2_000_000));
+        assert_eq!(owners.owner(&key), None);
+
+        owners.observe(&event(key, 1111, EtwEventKind::Send, 3_000_000));
+        assert_eq!(owners.owner(&key), None);
+
+        owners.observe(&event(key, 2222, EtwEventKind::Receive, 4_000_000));
+        assert_eq!(owners.owner(&key), None);
+
+        owners.observe(&event(key, 2222, EtwEventKind::Connect, 5_000_000));
+        assert_eq!(owners.owner(&key), Some(2222));
+    }
+}
