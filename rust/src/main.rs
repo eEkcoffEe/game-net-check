@@ -1,4 +1,5 @@
 mod correlation;
+mod flow_stats;
 mod ownership;
 
 mod capture;
@@ -240,6 +241,8 @@ fn run_correlation(local_ip: std::net::Ipv4Addr, exe: &str) -> Result<(), String
         }
     }
 
+    let mut flows = flow_stats::aggregate_flows(&correlated, &target_pids);
+
     println!("Target process: {exe}");
     let mut target_pids_sorted: Vec<u32> = target_pids.into_iter().collect();
     target_pids_sorted.sort_unstable();
@@ -255,6 +258,30 @@ fn run_correlation(local_ip: std::net::Ipv4Addr, exe: &str) -> Result<(), String
     println!("Target process packets: {target_packets}");
     println!("Target outbound packets: {target_outbound}");
     println!("Target inbound packets: {target_inbound}");
+
+    println!("Target flows: {}", flows.len());
+
+    // Сортировка по суммарному числу пакетов по убыванию
+    flows.sort_by_key(|flow| std::cmp::Reverse(flow.outbound_packets + flow.inbound_packets));
+
+    println!();
+    println!(
+        "PID | Protocol | Local port | Remote IP | Remote port | Out packets | In packets | Out bytes | In bytes"
+    );
+    for flow in flows.iter().take(20) {
+        println!(
+            "{} | {} | {} | {} | {} | {} | {} | {} | {}",
+            flow.pid,
+            flow.flow_key.protocol,
+            flow.flow_key.local_port,
+            flow.flow_key.remote_ip,
+            flow.flow_key.remote_port,
+            flow.outbound_packets,
+            flow.inbound_packets,
+            flow.outbound_bytes,
+            flow.inbound_bytes
+        );
+    }
 
     Ok(())
 }
