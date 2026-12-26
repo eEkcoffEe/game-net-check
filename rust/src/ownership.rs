@@ -80,6 +80,21 @@ impl FlowOwners {
         (pid != 0 && age < FLOW_OWNER_TTL_US).then_some(pid)
     }
 
+    /// Удаление всех записей указанного владельца PID
+    /// Возвращает количество удалённых записей.
+    /// PID=0 не удаляет записи, записи остальных владельцев сохраняются.
+    #[cfg(test)]
+    pub fn remove_pid(&mut self, pid: u32) -> usize {
+        if pid == 0 {
+            return 0;
+        }
+
+        let before = self.owners.len();
+        self.owners
+            .retain(|_key, (owner_pid, _ts)| *owner_pid != pid);
+        before.saturating_sub(self.owners.len())
+    }
+
     /// Удаление записей старше FLOW_OWNER_TTL_US
     /// Возвращает количество удалённых записей
     pub fn prune_expired(&mut self, now_us: u64) -> usize {
@@ -829,5 +844,60 @@ mod tests {
         });
 
         assert_eq!(owners.owner(&new_key), Some(3333));
+    }
+
+    #[test]
+    fn test_remove_pid_deletes_only_target_owner() {
+        let mut owners = FlowOwners::new();
+        let key1 = sample_key(Protocol::Tcp);
+        let key2 = FlowKey {
+            local_port: 51001,
+            ..sample_key(Protocol::Tcp)
+        };
+
+        let key3 = FlowKey {
+            local_port: 51002,
+            ..sample_key(Protocol::Tcp)
+        };
+
+        owners.observe(&event(key1, 1111, EtwEventKind::Connect, 1_000_000));
+        owners.observe(&event(key2, 2222, EtwEventKind::Connect, 1_000_000));
+
+        // Третий поток: Connect с PID=1111, затем Disconnect сбрасывает владельца в PID=0
+        owners.observe(&event(key3, 1111, EtwEventKind::Connect, 2_000_000));
+        owners.observe(&event(key3, 1111, EtwEventKind::Disconnect, 3_000_000));
+
+        // Запись с PID=0 существует в таблице
+        assert_eq!(
+            owners.owners.get(&key3).map(|(pid, ts)| (*pid, *ts)),
+            Some((0, 3_000_000))
+        );
+
+        // PID=0 не удаляет записи
+        assert_eq!(owners.remove_pid(0), 0);
+        assert_eq!(owners.owner(&key1), Some(1111));
+        // Сброшенная запись с PID=0 сохраняется и после remove_pid(0)
+        assert_eq!(
+            owners.owners.get(&key3).map(|(pid, ts)| (*pid, *ts)),
+            Some((0, 3_000_000))
+        );
+
+        // Удаляются только записи владельца 1111
+        assert_eq!(owners.remove_pid(1111), 1);
+        assert_eq!(owners.owner(&key1), None);
+        assert!(!owners.owners.contains_key(&key1));
+        assert_eq!(owners.owner(&key2), Some(2222));
+        // Сброшенная запись с PID=0 не принадлежит владельцу 1111 и сохраняется
+        assert_eq!(
+            owners.owners.get(&key3).map(|(pid, ts)| (*pid, *ts)),
+            Some((0, 3_000_000))
+        );
+
+        // Повторное удаление того же PID ничего не находит
+        assert_eq!(owners.remove_pid(1111), 0);
+
+        // Удалённое соединение можно зарегистрировать заново
+        owners.observe(&event(key1, 1111, EtwEventKind::Connect, 2_000_000));
+        assert_eq!(owners.owner(&key1), Some(1111));
     }
 }

@@ -47,6 +47,16 @@ impl Correlator {
         self.owners.prune_expired(now_us)
     }
 
+    /// Удаление всех владельцев с указанным PID
+    ///
+    /// Делегирует удаление в FlowOwners::remove_pid().
+    /// Возвращает количество удалённых записей.
+    /// PID=0 не удаляет записи.
+    #[cfg(test)]
+    pub fn remove_pid(&mut self, pid: u32) -> usize {
+        self.owners.remove_pid(pid)
+    }
+
     /// Обработка события корреляции
     ///
     /// События должны поступать в хронологическом порядке.
@@ -454,5 +464,88 @@ mod tests {
         // По истечении TTL запись удаляется
         assert_eq!(correlator.advance_time(245_500_000), 1);
         assert_eq!(correlator.last_prune_us, Some(245_500_000));
+    }
+
+    #[test]
+    fn test_remove_pid_delegates_to_owners() {
+        let key = sample_key();
+        let mut correlator = Correlator::new();
+
+        // Два владельца: 1111 и 2222
+        correlator.process_event(CorrelationEvent::Etw(EtwEvent {
+            flow_key: key,
+            pid: 1111,
+            kind: crate::network::EtwEventKind::Connect,
+            size: 64,
+            capture_time_us: 1_000_000,
+        }));
+
+        let other = FlowKey {
+            local_port: 8081,
+            ..sample_key()
+        };
+        correlator.process_event(CorrelationEvent::Etw(EtwEvent {
+            flow_key: other,
+            pid: 2222,
+            kind: crate::network::EtwEventKind::Connect,
+            size: 64,
+            capture_time_us: 1_000_000,
+        }));
+
+        // PID=0 не удаляет записи
+        assert_eq!(correlator.remove_pid(0), 0);
+
+        // Удаляется только владелец 1111; 2222 сохраняется
+        assert_eq!(correlator.remove_pid(1111), 1);
+
+        // Повторное удаление того же PID ничего не находит
+        assert_eq!(correlator.remove_pid(1111), 0);
+
+        // Пакет по удалённому ключу не получает PID
+        let result = correlator
+            .process_event(CorrelationEvent::Packet(PacketEvent::new(
+                key,
+                Direction::Inbound,
+                2_000_000,
+                100,
+                50,
+                None,
+            )))
+            .expect("пакет должен вернуть результат");
+        assert_eq!(result.1, None);
+
+        // Пакет второго потока кореллируется с владельцем 2222
+        let result = correlator
+            .process_event(CorrelationEvent::Packet(PacketEvent::new(
+                other,
+                Direction::Inbound,
+                2_500_000,
+                100,
+                50,
+                None,
+            )))
+            .expect("пакет должен вернуть результат");
+        assert_eq!(result.1, Some(2222));
+
+        // Удалённое соединение регистрируется заново новым владельцем
+        correlator.process_event(CorrelationEvent::Etw(EtwEvent {
+            flow_key: key,
+            pid: 2222,
+            kind: crate::network::EtwEventKind::Connect,
+            size: 64,
+            capture_time_us: 3_000_000,
+        }));
+
+        let result = correlator
+            .process_event(CorrelationEvent::Packet(PacketEvent::new(
+                key,
+                Direction::Inbound,
+                4_000_000,
+                100,
+                50,
+                None,
+            )))
+            .expect("пакет должен вернуть результат");
+        assert_eq!(result.1, Some(2222));
     }
 }
