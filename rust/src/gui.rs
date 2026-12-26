@@ -171,22 +171,42 @@ fn key_to_char(key: egui::Key) -> Option<char> {
 
 /// Нативное окно; сетевое ядро и CLI от этого модуля не зависят.
 pub fn run() -> Result<(), String> {
+    // Загружаем иконку из встроенных ресурсов
+    let icon_bytes = include_bytes!("../assets/icon.ico");
+    let icon_img = image::load_from_memory(icon_bytes)
+        .map_err(|e| format!("Failed to load icon: {e}"))?
+        .to_rgba8();
+    let icon_size = [icon_img.width() as usize, icon_img.height() as usize];
+    let icon_pixels = egui::ColorImage::from_rgba_unmultiplied(icon_size, icon_img.as_raw());
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([768.0, 680.0])
             .with_min_inner_size([710.0, 620.0])
             .with_decorations(false)
             .with_transparent(true)
-            .with_title("GameNetCheck 3.0"),
+            .with_title("GameNetCheck 3.0")
+            .with_icon(egui::IconData {
+                rgba: icon_img.as_raw().clone(),
+                width: icon_img.width(),
+                height: icon_img.height(),
+            }),
         ..Default::default()
     };
     eframe::run_native(
         "GameNetCheck 3.0",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
             install_theme(&cc.egui_ctx);
-            Ok(Box::new(App::new()))
+            let mut app = App::new();
+            // Загружаем текстуру иконки один раз
+            app.icon_texture = Some(cc.egui_ctx.load_texture(
+                "app_icon",
+                icon_pixels.clone(),
+                egui::TextureOptions::default(),
+            ));
+            Ok(Box::new(app))
         }),
     )
     .map_err(|error| error.to_string())
@@ -338,6 +358,7 @@ struct App {
     flow_details: bool,
     candidate_details: bool,
     show_udp_details: bool,
+    icon_texture: Option<egui::TextureHandle>,
 }
 
 impl App {
@@ -362,6 +383,7 @@ impl App {
             flow_details: false,
             candidate_details: false,
             show_udp_details: false,
+            icon_texture: None,
         };
         app.refresh_lists();
         app
@@ -1241,7 +1263,7 @@ impl eframe::App for App {
                 let window = ui.max_rect();
                 let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
                 draw_panel(ui, window, BG, if maximized { 0 } else { 12 }, true);
-                title_bar(ui, ctx, window);
+                title_bar(ui, ctx, window, self.icon_texture.as_ref());
                 self.controls(ui, ctx, window, view);
                 stats_cards(ui, window, view);
                 // Эталон 768 × 680. При увеличении окна растёт только таблица.
@@ -1512,7 +1534,12 @@ fn action_button(
     }
 }
 
-fn title_bar(ui: &mut egui::Ui, ctx: &egui::Context, window: egui::Rect) {
+fn title_bar(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    window: egui::Rect,
+    icon_texture: Option<&egui::TextureHandle>,
+) {
     let y = window.top();
     let x = window.left();
     let r = window.right();
@@ -1528,36 +1555,14 @@ fn title_bar(ui: &mut egui::Ui, ctx: &egui::Context, window: egui::Rect) {
     } else if drag.drag_started() {
         ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
     }
-    let icon = box_rect(x + 16.0, y + 19.0, 14.0, 14.0);
-    let icon_color = egui::Color32::from_rgb(96, 165, 250);
-    let pen = egui::Stroke::new(1.4_f32, icon_color);
-    ui.painter().rect_stroke(
-        icon,
-        egui::CornerRadius::same(3),
-        pen,
-        egui::StrokeKind::Inside,
-    );
-    ui.painter().line_segment(
-        [
-            icon.left_center() + egui::vec2(2.0, 1.0),
-            icon.center() + egui::vec2(-1.0, -2.0),
-        ],
-        pen,
-    );
-    ui.painter().line_segment(
-        [
-            icon.center() + egui::vec2(-1.0, -2.0),
-            icon.center() + egui::vec2(2.0, 1.0),
-        ],
-        pen,
-    );
-    ui.painter().line_segment(
-        [
-            icon.center() + egui::vec2(2.0, 1.0),
-            icon.right_center() + egui::vec2(-2.0, -3.0),
-        ],
-        pen,
-    );
+    // Рисуем иконку из текстуры
+    if let Some(texture) = icon_texture {
+        let icon_rect = box_rect(x + 16.0, y + 19.0, 14.0, 14.0);
+        ui.put(
+            icon_rect,
+            egui::Image::new(texture).fit_to_exact_size(icon_rect.size()),
+        );
+    }
     paint_text(
         ui,
         egui::pos2(x + 40.0, y + 26.0),
