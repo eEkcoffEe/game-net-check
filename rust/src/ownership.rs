@@ -67,6 +67,18 @@ impl FlowOwners {
             .and_then(|(pid, _ts)| if *pid != 0 { Some(*pid) } else { None })
     }
 
+    /// Получение PID владельца по ключу потока и времени захвата пакета
+    /// Возвращает Some(PID), только если:
+    /// 1. Ключ существует в HashMap
+    /// 2. PID не равен 0
+    /// 3. capture_time_us не больше timestamp записи
+    /// 4. Возраст записи (capture_time_us - timestamp) меньше FLOW_OWNER_TTL_US
+    pub fn owner_at(&self, key: &FlowKey, capture_time_us: u64) -> Option<u32> {
+        let &(pid, timestamp) = self.owners.get(key)?;
+        let age = capture_time_us.checked_sub(timestamp)?;
+        (pid != 0 && age < FLOW_OWNER_TTL_US).then_some(pid)
+    }
+
     /// Удаление записей старше FLOW_OWNER_TTL_US
     /// Возвращает количество удалённых записей
     pub fn prune_expired(&mut self, now_us: u64) -> usize {
@@ -88,6 +100,122 @@ impl FlowOwners {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_owner_at_valid() {
+        let mut owners = FlowOwners::new();
+        let key = FlowKey {
+            protocol: Protocol::Tcp,
+            local_ip: std::net::Ipv4Addr::new(127, 0, 0, 1),
+            local_port: 8080,
+            remote_ip: std::net::Ipv4Addr::new(93, 184, 216, 34),
+            remote_port: 443,
+        };
+
+        let connect_event = EtwEvent {
+            flow_key: key,
+            pid: 1111,
+            kind: EtwEventKind::Connect,
+            size: 64,
+            capture_time_us: 1_000_000,
+        };
+
+        owners.observe(&connect_event);
+
+        // Запрос в момент записи должен вернуть Some(1111)
+        assert_eq!(owners.owner_at(&key, 1_000_000), Some(1111));
+
+        // Запрос в пределах TTL (120_000_000 мкс) должен вернуть Some(1111)
+        assert_eq!(owners.owner_at(&key, 120_999_999), Some(1111));
+    }
+
+    #[test]
+    fn test_owner_at_before_observation() {
+        let mut owners = FlowOwners::new();
+        let key = FlowKey {
+            protocol: Protocol::Tcp,
+            local_ip: std::net::Ipv4Addr::new(127, 0, 0, 1),
+            local_port: 8080,
+            remote_ip: std::net::Ipv4Addr::new(93, 184, 216, 34),
+            remote_port: 443,
+        };
+
+        let connect_event = EtwEvent {
+            flow_key: key,
+            pid: 1111,
+            kind: EtwEventKind::Connect,
+            size: 64,
+            capture_time_us: 1_000_000,
+        };
+
+        owners.observe(&connect_event);
+
+        // Запрос до записи (capture_time_us < timestamp) должен вернуть None
+        assert_eq!(owners.owner_at(&key, 999_999), None);
+    }
+
+    #[test]
+    fn test_owner_at_expired() {
+        let mut owners = FlowOwners::new();
+        let key = FlowKey {
+            protocol: Protocol::Tcp,
+            local_ip: std::net::Ipv4Addr::new(127, 0, 0, 1),
+            local_port: 8080,
+            remote_ip: std::net::Ipv4Addr::new(93, 184, 216, 34),
+            remote_port: 443,
+        };
+
+        let connect_event = EtwEvent {
+            flow_key: key,
+            pid: 1111,
+            kind: EtwEventKind::Connect,
+            size: 64,
+            capture_time_us: 1_000_000,
+        };
+
+        owners.observe(&connect_event);
+
+        // Запрос после TTL должен вернуть None
+        assert_eq!(owners.owner_at(&key, 121_000_000), None);
+    }
+
+    #[test]
+    fn test_owner_at_unknown() {
+        let mut owners = FlowOwners::new();
+        let key = FlowKey {
+            protocol: Protocol::Tcp,
+            local_ip: std::net::Ipv4Addr::new(127, 0, 0, 1),
+            local_port: 8080,
+            remote_ip: std::net::Ipv4Addr::new(93, 184, 216, 34),
+            remote_port: 443,
+        };
+
+        // Сначала ключ отсутствует
+        assert_eq!(owners.owner_at(&key, 1_000_000), None);
+
+        let connect_event = EtwEvent {
+            flow_key: key,
+            pid: 1111,
+            kind: EtwEventKind::Connect,
+            size: 64,
+            capture_time_us: 1_000_000,
+        };
+
+        owners.observe(&connect_event);
+
+        let disconnect_event = EtwEvent {
+            flow_key: key,
+            pid: 1111,
+            kind: EtwEventKind::Disconnect,
+            size: 0,
+            capture_time_us: 2_000_000,
+        };
+
+        owners.observe(&disconnect_event);
+
+        // После Disconnect с тем же PID запись существует, но PID=0
+        assert_eq!(owners.owner_at(&key, 2_000_000), None);
+    }
 
     #[test]
     fn test_register_owner() {
