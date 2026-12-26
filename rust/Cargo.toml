@@ -4,6 +4,7 @@ version = "3.0.0-dev"
 edition = "2024"
 
 [dependencies]
+eframe = "0.31"
 ferrisetw = "=1.2.0"
 pcap = "2.5.0"
 serde = { version = "1", features = ["derive"] }

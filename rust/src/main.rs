@@ -1,5 +1,6 @@
 mod correlation;
 mod flow_stats;
+mod gui;
 mod ownership;
 mod tcp_diagnostics;
 mod udp_diagnostics;
@@ -28,11 +29,13 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     match args.as_slice() {
-        [] => {
-            println!("GameNetCheck v{}", env!("CARGO_PKG_VERSION"));
-            println!("Architecture: {}", std::env::consts::ARCH);
-            ExitCode::SUCCESS
-        }
+        [] => match gui::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("GUI error: {error}");
+                ExitCode::FAILURE
+            }
+        },
 
         [arg] if arg == "--interfaces" => match interfaces::get_interfaces() {
             Ok(devices) => {
