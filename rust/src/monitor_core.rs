@@ -6,6 +6,9 @@ use crate::network::Direction;
 use crate::tcp_diagnostics::{TcpCandidate, TcpDiagnostics};
 use crate::udp_diagnostics::{UdpCandidate, UdpDiagnostics};
 
+/// Минимальный интервал между очистками устаревших записей (5 секунд)
+const PRUNE_INTERVAL_US: u64 = 5_000_000;
+
 pub struct MonitorSnapshot {
     pub flows: Vec<FlowStats>,
     pub tcp_candidates: Vec<TcpCandidate>,
@@ -28,6 +31,7 @@ pub struct MonitorCore {
     tcp: TcpDiagnostics,
     udp: UdpDiagnostics,
     target_pids: HashSet<u32>,
+    last_prune_us: Option<u64>,
     etw_events: u64,
     total_packets: u64,
     known_pid_packets: u64,
@@ -47,6 +51,7 @@ impl MonitorCore {
             tcp: TcpDiagnostics::new(max_flows),
             udp: UdpDiagnostics::new(max_flows),
             target_pids,
+            last_prune_us: None,
             etw_events: 0,
             total_packets: 0,
             known_pid_packets: 0,
@@ -60,7 +65,17 @@ impl MonitorCore {
     }
 
     /// Обрабатывает очередное событие в хронологическом порядке.
+    ///
+    /// Перед обработкой выполняет периодическую очистку
+    /// устаревших записей по timestamp текущего события.
     pub fn process_event(&mut self, event: CorrelationEvent) {
+        let now_us = match &event {
+            CorrelationEvent::Etw(etw) => etw.capture_time_us,
+            CorrelationEvent::Packet(packet) => packet.capture_time_us,
+        };
+
+        self.prune(now_us);
+
         let Some((packet, pid)) = self.correlator.process_event(event) else {
             self.etw_events += 1;
             return;
@@ -93,6 +108,33 @@ impl MonitorCore {
         if !self.udp.observe(&packet, pid, &self.target_pids) {
             self.udp_limit_rejections += 1;
         }
+    }
+
+    /// Выполняет периодическую очистку устаревших записей.
+    ///
+    /// now_us — время в микросекундах в той же системе времени,
+    /// что и временные метки событий. Между очистками интервалом
+    /// PRUNE_INTERVAL_US метод возвращает без изменений; уменьшение
+    /// now_us очистку не выполняет и last_prune_us не сбрасывает.
+    /// Счётчики событий и признаки потерь очисткой не сбрасываются.
+    pub fn advance_time(&mut self, now_us: u64) {
+        self.prune(now_us);
+    }
+
+    /// Периодическая очистка с гейтом PRUNE_INTERVAL_US
+    fn prune(&mut self, now_us: u64) {
+        if let Some(last) = self.last_prune_us
+            && (now_us < last || now_us - last < PRUNE_INTERVAL_US)
+        {
+            return;
+        }
+
+        self.last_prune_us = Some(now_us);
+
+        self.correlator.advance_time(now_us);
+        self.flows.prune_expired(now_us);
+        self.tcp.prune_expired(now_us);
+        self.udp.prune_expired(now_us);
     }
 
     /// Возвращает текущую статистику без сброса накопленных данных.
@@ -304,5 +346,103 @@ mod tests {
 
         assert!(after.tcp_candidates.is_empty());
         assert!(after.udp_candidates.is_empty());
+    }
+
+    #[test]
+    fn test_advance_time_prunes_stale_records_without_new_events() {
+        let mut core = MonitorCore::new(HashSet::from([1111]), 10);
+        let tcp_flow = key(Protocol::Tcp, 10000);
+        let udp_flow = key(Protocol::Udp, 10001);
+
+        // События в хронологическом порядке:
+        // сначала всё, что происходит на первой секунде.
+        etw(&mut core, tcp_flow, 1111, EtwEventKind::Connect, 1_000_000);
+        packet(
+            &mut core,
+            tcp_flow,
+            Direction::Outbound,
+            1_000_000,
+            Some(0x02),
+        );
+        etw(&mut core, udp_flow, 1111, EtwEventKind::Receive, 1_000_000);
+        packet(&mut core, udp_flow, Direction::Inbound, 1_000_000, None);
+
+        // Затем вторая секунда и далее.
+        packet(
+            &mut core,
+            tcp_flow,
+            Direction::Outbound,
+            2_000_000,
+            Some(0x02),
+        );
+        for i in 0..20 {
+            packet(
+                &mut core,
+                udp_flow,
+                Direction::Outbound,
+                2_000_000 + i * 500_000,
+                None,
+            );
+        }
+
+        let before = core.snapshot(12_000_000);
+        assert!(before.complete);
+        assert_eq!(before.flows.len(), 2);
+        assert_eq!(before.tcp_candidates.len(), 1);
+        assert_eq!(before.udp_candidates.len(), 1);
+
+        // Без новых событий: очистка по устаревшим записям.
+        core.advance_time(132_000_000);
+
+        let after = core.snapshot(132_000_000);
+        assert!(after.flows.is_empty());
+        assert!(after.tcp_candidates.is_empty());
+        assert!(after.udp_candidates.is_empty());
+
+        // Счётчики не сбрасываются очисткой.
+        assert_eq!(after.etw_events, 2);
+        assert_eq!(after.total_packets, 23);
+    }
+
+    #[test]
+    fn test_advance_time_prune_frees_capacity_before_processing() {
+        let mut core = MonitorCore::new(HashSet::from([1111]), 1);
+        let first = key(Protocol::Tcp, 10000);
+        let second = key(Protocol::Tcp, 10001);
+
+        etw(&mut core, first, 1111, EtwEventKind::Connect, 1_000_000);
+        packet(&mut core, first, Direction::Outbound, 1_000_000, Some(0x02));
+
+        // Второй поток отклоняется из-за лимита.
+        etw(&mut core, second, 1111, EtwEventKind::Connect, 6_000_000);
+        packet(
+            &mut core,
+            second,
+            Direction::Outbound,
+            6_000_000,
+            Some(0x02),
+        );
+
+        let before = core.snapshot(12_000_000);
+        assert_eq!(before.flow_limit_rejections, 1);
+        assert_eq!(before.flows.len(), 1);
+        assert_eq!(before.flows[0].flow_key, first);
+
+        // Ручной advance_time не вызывается: обработка нового события
+        // автоматически очищает устаревшую запись и освобождает ёмкость.
+        etw(&mut core, second, 1111, EtwEventKind::Connect, 121_000_001);
+        packet(
+            &mut core,
+            second,
+            Direction::Outbound,
+            121_000_002,
+            Some(0x02),
+        );
+
+        let after = core.snapshot(121_000_002);
+        assert_eq!(after.flows.len(), 1);
+        assert_eq!(after.flows[0].flow_key, second);
+        // Признак потери не сбрасывается очисткой.
+        assert_eq!(after.flow_limit_rejections, 1);
     }
 }

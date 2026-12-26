@@ -57,8 +57,16 @@ impl MonitorPipeline {
         let ready = self.buffer.drain_ready(now_us);
         let count = ready.len();
 
+        // Сначала обрабатываются все готовые события: только после
+        // этого очистка привязана к безопасной временной границе,
+        // а не к now_us — записи, которые ещё могут получить
+        // поздние события, не удаляются.
         for event in ready {
             self.core.process_event(event);
+        }
+
+        if let Some(watermark) = self.buffer.watermark_us() {
+            self.core.advance_time(watermark);
         }
 
         count
@@ -94,6 +102,10 @@ impl MonitorPipeline {
             final_us = final_us.max(time_us);
             self.core.process_event(event);
         }
+
+        // После завершения сборщиков поздние события невозможны,
+        // поэтому устаревшие записи удаляются по итоговой границе.
+        self.core.advance_time(final_us);
 
         Self::build_snapshot(
             &self.core,
@@ -354,5 +366,91 @@ mod tests {
         assert_eq!(snapshot.late_events, 0);
         assert_eq!(snapshot.buffer_full_events, 0);
         assert!(snapshot.monitor.complete);
+    }
+
+    #[test]
+    fn test_pipeline_prune_uses_watermark_not_now() {
+        let mut pipeline = MonitorPipeline::new(HashSet::from([1111]), 10, 500_000, 10);
+
+        pipeline.push(etw(400_000)).unwrap();
+        pipeline
+            .push(packet(400_000, Direction::Outbound, None))
+            .unwrap();
+
+        assert_eq!(pipeline.advance_time(120_400_000), 2);
+
+        // Очистка по границе 119_900_000: активность 400_000 ещё не
+        // старше TTL. По now_us = 120_400_000 поток был бы удалён.
+        let snapshot = pipeline.snapshot();
+        assert_eq!(snapshot.watermark_us, Some(119_900_000));
+        assert_eq!(snapshot.monitor.flows.len(), 1);
+
+        // Граница 125_000_000: интервал 5_600_000 мкс истёк,
+        // очистка выполняется даже без новых событий.
+        assert_eq!(pipeline.advance_time(125_500_000), 0);
+
+        let after = pipeline.snapshot();
+        assert_eq!(after.watermark_us, Some(125_000_000));
+        assert!(after.monitor.flows.is_empty());
+    }
+
+    #[test]
+    fn test_pipeline_finish_prunes_stale_records() {
+        let mut pipeline = MonitorPipeline::new(HashSet::from([1111]), 10, 500_000, 10);
+
+        pipeline.push(etw(1_500_000)).unwrap();
+        pipeline
+            .push(packet(1_500_000, Direction::Outbound, None))
+            .unwrap();
+
+        assert_eq!(pipeline.advance_time(2_000_000), 2);
+        assert_eq!(pipeline.snapshot().monitor.flows.len(), 1);
+
+        // После завершения поздние события невозможны,
+        // поэтому очистка по итоговой границе удаляет записи.
+        let snapshot = pipeline.finish(130_000_000);
+
+        assert_eq!(snapshot.watermark_us, Some(130_000_000));
+        assert!(snapshot.monitor.flows.is_empty());
+        assert!(snapshot.monitor.complete);
+    }
+
+    #[test]
+    fn test_pipeline_prune_keeps_owner_for_packet_at_119s() {
+        let mut pipeline = MonitorPipeline::new(HashSet::from([1111]), 10, 500_000, 10);
+
+        // Первая секунда: ETW и пакет, владелец PID=1111.
+        pipeline.push(etw(1_000_000)).unwrap();
+        pipeline
+            .push(packet(1_000_000, Direction::Outbound, None))
+            .unwrap();
+
+        // Граница 1_000_000 обрабатывает оба события:
+        // пакет получает PID владельца.
+        assert_eq!(pipeline.advance_time(1_500_000), 2);
+
+        let after_first = pipeline.snapshot();
+        assert_eq!(after_first.watermark_us, Some(1_000_000));
+        assert_eq!(after_first.monitor.known_pid_packets, 1);
+        assert_eq!(after_first.monitor.flows.len(), 1);
+        assert_eq!(after_first.monitor.flows[0].pid, 1111);
+
+        // Следующий пакет — на 119-й секунде.
+        pipeline
+            .push(packet(119_000_000, Direction::Outbound, None))
+            .unwrap();
+
+        // Водительская граница 130_000_000 выдаёт пакет:
+        // возраст владельца на момент пакета 119_000_000 < TTL 120_000_000,
+        // поэтому очистка сохраняет владельца и учитывает пакет.
+        assert_eq!(pipeline.advance_time(130_500_000), 1);
+
+        let snapshot = pipeline.snapshot();
+        assert_eq!(snapshot.watermark_us, Some(130_000_000));
+        assert_eq!(snapshot.monitor.known_pid_packets, 2);
+        assert_eq!(snapshot.monitor.unknown_pid_packets, 0);
+        assert_eq!(snapshot.monitor.flows.len(), 1);
+        assert_eq!(snapshot.monitor.flows[0].pid, 1111);
+        assert_eq!(snapshot.monitor.flows[0].outbound_packets, 2);
     }
 }
