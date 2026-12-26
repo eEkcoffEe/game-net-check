@@ -33,6 +33,108 @@ const GREEN_BG: egui::Color32 = egui::Color32::from_rgb(0x13, 0x35, 0x2d);
 const RED_BG: egui::Color32 = egui::Color32::from_rgb(0x42, 0x24, 0x30);
 const GOLD_BG: egui::Color32 = egui::Color32::from_rgb(0x40, 0x35, 0x20);
 const ROW_HEIGHT: f32 = 38.0;
+const SEARCH_RESET_MS: u128 = 1000;
+
+/// Состояние поиска по буквам в выпадающем списке процессов.
+struct ProcessSearch {
+    last_key: Option<char>,
+    match_index: usize,
+    last_press: std::time::Instant,
+}
+
+impl Default for ProcessSearch {
+    fn default() -> Self {
+        Self {
+            last_key: None,
+            match_index: 0,
+            last_press: std::time::Instant::now(),
+        }
+    }
+}
+
+impl ProcessSearch {
+    fn reset(&mut self) {
+        self.last_key = None;
+        self.match_index = 0;
+    }
+
+    /// Возвращает индекс совпадения или None, если совпадений нет.
+    fn find_match(&mut self, key: char, names: &[String]) -> Option<usize> {
+        let now = std::time::Instant::now();
+        let elapsed = now.duration_since(self.last_press);
+
+        // Если прошло больше секунды, сбрасываем поиск
+        if elapsed.as_millis() > SEARCH_RESET_MS {
+            self.reset();
+        }
+        self.last_press = now;
+
+        let key_lower = key.to_ascii_lowercase();
+
+        // Если нажата та же клавиша, переходим к следующему совпадению
+        if self.last_key == Some(key) {
+            let start = self.match_index;
+            // Ищем совпадения после текущего индекса
+            for (i, name) in names.iter().enumerate().skip(start) {
+                if name.to_ascii_lowercase().starts_with(key_lower) {
+                    self.match_index = i + 1;
+                    return Some(i);
+                }
+            }
+            // Если дальше совпадений нет, начинаем с начала
+            for (i, name) in names.iter().enumerate().take(start) {
+                if name.to_ascii_lowercase().starts_with(key_lower) {
+                    self.match_index = i + 1;
+                    return Some(i);
+                }
+            }
+        } else {
+            // Первое нажатие новой клавиши
+            self.last_key = Some(key);
+            self.match_index = 0;
+            for (i, name) in names.iter().enumerate() {
+                if name.to_ascii_lowercase().starts_with(key_lower) {
+                    self.match_index = i + 1;
+                    return Some(i);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Преобразует клавишу egui в символ для поиска процессов.
+fn key_to_char(key: egui::Key) -> Option<char> {
+    match key {
+        egui::Key::A => Some('a'),
+        egui::Key::B => Some('b'),
+        egui::Key::C => Some('c'),
+        egui::Key::D => Some('d'),
+        egui::Key::E => Some('e'),
+        egui::Key::F => Some('f'),
+        egui::Key::G => Some('g'),
+        egui::Key::H => Some('h'),
+        egui::Key::I => Some('i'),
+        egui::Key::J => Some('j'),
+        egui::Key::K => Some('k'),
+        egui::Key::L => Some('l'),
+        egui::Key::M => Some('m'),
+        egui::Key::N => Some('n'),
+        egui::Key::O => Some('o'),
+        egui::Key::P => Some('p'),
+        egui::Key::Q => Some('q'),
+        egui::Key::R => Some('r'),
+        egui::Key::S => Some('s'),
+        egui::Key::T => Some('t'),
+        egui::Key::U => Some('u'),
+        egui::Key::V => Some('v'),
+        egui::Key::W => Some('w'),
+        egui::Key::X => Some('x'),
+        egui::Key::Y => Some('y'),
+        egui::Key::Z => Some('z'),
+        _ => None,
+    }
+}
 
 /// Нативное окно; сетевое ядро и CLI от этого модуля не зависят.
 pub fn run() -> Result<(), String> {
@@ -109,7 +211,7 @@ fn install_theme(ctx: &egui::Context) {
     visuals.widgets.active.fg_stroke = fg;
     visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
     visuals.selection.bg_fill = egui::Color32::from_rgb(0x1d, 0x4e, 0xd8);
-    visuals.selection.stroke = egui::Stroke::new(1.0_f32, BLUE);
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
     visuals.window_corner_radius = egui::CornerRadius::same(8);
     visuals.menu_corner_radius = egui::CornerRadius::same(6);
     style.visuals = visuals;
@@ -188,6 +290,7 @@ struct App {
     interface_options: Vec<(String, Ipv4Addr)>,
     process_index: Option<usize>,
     interface_index: Option<usize>,
+    process_search: ProcessSearch,
     running: bool,
     stopping: bool,
     stop: Option<Arc<AtomicBool>>,
@@ -210,6 +313,7 @@ impl App {
             interface_options: Vec::new(),
             process_index: None,
             interface_index: None,
+            process_search: ProcessSearch::default(),
             running: false,
             stopping: false,
             stop: None,
@@ -566,29 +670,71 @@ impl App {
                 .cloned()
                 .unwrap_or_else(|| "Выберите процесс".to_string());
             let max_chars = ((process_rect.width() - 36.0) / 7.5).max(10.0) as usize;
-            egui::ComboBox::from_id_salt("process_combo")
+            let combo_response = egui::ComboBox::from_id_salt("process_combo")
                 .width(process_rect.width())
                 .selected_text(
                     egui::RichText::new(short_text(&selected, max_chars)).font(regular(14.0)),
                 )
                 .show_ui(ui, |ui| {
+                    // Обработка клавиатуры внутри show_ui - выполняется только когда список открыт
+                    let events: Vec<egui::Event> = ui.ctx().input(|i| i.events.clone());
+                    let mut text_handled = false;
+                    for event in events {
+                        match event {
+                            egui::Event::Text(text) => {
+                                let ch = text.chars().next().filter(|c| c.is_alphabetic());
+                                if let Some(match_idx) = ch.and_then(|ch| {
+                                    self.process_search.find_match(ch, &self.processes)
+                                }) {
+                                    self.process_index = Some(match_idx);
+                                    text_handled = true;
+                                }
+                            }
+                            egui::Event::Key {
+                                key, pressed: true, ..
+                            } => {
+                                // Обрабатываем буквы A-Z через Key, если Text не обработал
+                                if let Some(match_idx) =
+                                    key_to_char(key).filter(|_| !text_handled).and_then(|ch| {
+                                        self.process_search.find_match(ch, &self.processes)
+                                    })
+                                {
+                                    self.process_index = Some(match_idx);
+                                }
+                                match key {
+                                    egui::Key::Enter => {
+                                        // Enter подтверждает текущий выбор - список закроется автоматически
+                                    }
+                                    egui::Key::Escape => {
+                                        // Escape закрывает список - egui обработает автоматически
+                                        self.process_search.reset();
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
                     egui::ScrollArea::vertical()
                         .id_salt("process_combo_scroll")
                         .max_height(280.0)
                         .show(ui, |ui| {
                             for (i, name) in self.processes.iter().enumerate() {
-                                if ui
-                                    .selectable_label(self.process_index == Some(i), name.as_str())
-                                    .clicked()
-                                {
+                                let response = ui
+                                    .selectable_label(self.process_index == Some(i), name.as_str());
+                                if self.process_index == Some(i) {
+                                    response.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                if response.clicked() {
                                     self.process_index = Some(i);
                                     ui.close_menu();
                                 }
                             }
                         });
-                })
-                .response
-                .on_hover_text(selected);
+                });
+
+            combo_response.response.on_hover_text(selected);
         });
 
         let mut interface_ui = region(ui, interface_rect, "interface_region");
@@ -847,7 +993,7 @@ impl App {
             ui,
             egui::pos2(window.right() - 14.0, y),
             egui::Align2::RIGHT_CENTER,
-            format!("v{}", env!("CARGO_PKG_VERSION")),
+            format!("v{}", env!("CARGO_PKG_VERSION").trim_end_matches("-dev")),
             regular(13.0),
             TEXT,
         );
@@ -1812,4 +1958,82 @@ fn udp_candidates_table(ui: &mut egui::Ui, candidates: &[UdpCandidate]) {
                 ui.end_row();
             }
         });
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_process_search_first_match() {
+        let mut search = ProcessSearch::default();
+        let names = vec![
+            "chrome.exe".to_string(),
+            "firefox.exe".to_string(),
+            "code.exe".to_string(),
+            "chrome.exe".to_string(),
+        ];
+
+        // Первое нажатие 'c' должно найти chrome.exe
+        let result = search.find_match('c', &names);
+        assert_eq!(result, Some(0));
+    }
+
+    #[test]
+    fn test_process_search_next_match() {
+        let mut search = ProcessSearch::default();
+        let names = vec![
+            "chrome.exe".to_string(),
+            "firefox.exe".to_string(),
+            "notepad.exe".to_string(),
+            "chrome.exe".to_string(),
+        ];
+
+        // Первое нажатие 'c'
+        let result1 = search.find_match('c', &names);
+        assert_eq!(result1, Some(0));
+
+        // Второе нажатие 'c' должно найти chrome.exe
+        let result2 = search.find_match('c', &names);
+        assert_eq!(result2, Some(3));
+    }
+
+    #[test]
+    fn test_process_search_case_insensitive() {
+        let mut search = ProcessSearch::default();
+        let names = vec!["Chrome.exe".to_string(), "firefox.exe".to_string()];
+
+        // Нажатие 'c' должно найти Chrome.exe (регистр не важен)
+        let result = search.find_match('c', &names);
+        assert_eq!(result, Some(0));
+    }
+
+    #[test]
+    fn test_process_search_no_match() {
+        let mut search = ProcessSearch::default();
+        let names = vec!["chrome.exe".to_string(), "firefox.exe".to_string()];
+
+        // Нажатие 'z' не должно найти совпадений
+        let result = search.find_match('z', &names);
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn test_process_search_reset() {
+        let mut search = ProcessSearch::default();
+        let names = vec![
+            "chrome.exe".to_string(),
+            "firefox.exe".to_string(),
+            "code.exe".to_string(),
+        ];
+
+        // Первое нажатие 'c'
+        search.find_match('c', &names);
+
+        // Сброс
+        search.reset();
+
+        // После сброса первое нажатие 'c' снова должно найти chrome.exe
+        let result = search.find_match('c', &names);
+        assert_eq!(result, Some(0));
+    }
 }
