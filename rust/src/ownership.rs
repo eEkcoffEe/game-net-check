@@ -82,7 +82,6 @@ impl FlowOwners {
 
     /// Удаление записей старше FLOW_OWNER_TTL_US
     /// Возвращает количество удалённых записей
-    #[cfg(test)]
     pub fn prune_expired(&mut self, now_us: u64) -> usize {
         let ttl = FLOW_OWNER_TTL_US;
         let before = self.owners.len();

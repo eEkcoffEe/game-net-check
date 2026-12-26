@@ -8,12 +8,17 @@ pub enum CorrelationEvent {
     Packet(PacketEvent),
 }
 
+/// Минимальный интервал между очистками устаревших владельцев (5 секунд)
+const PRUNE_INTERVAL_US: u64 = 5_000_000;
+
 /// Корреляция пакетов с событиями ETW
 ///
 /// Хранит таблицу владельцев потоков и обрабатывает события
 /// в хронологическом порядке.
 pub struct Correlator {
     owners: FlowOwners,
+    /// Временная метка последней очистки устаревших владельцев
+    last_prune_us: Option<u64>,
 }
 
 impl Correlator {
@@ -21,15 +26,40 @@ impl Correlator {
     pub fn new() -> Self {
         Self {
             owners: FlowOwners::new(),
+            last_prune_us: None,
         }
+    }
+
+    /// Периодическая очистка устаревших владельцев по времени событий
+    ///
+    /// Вызывает owners.prune_expired() не чаще одного раза за
+    /// PRUNE_INTERVAL_US. Возвращает количество удалённых записей.
+    /// Между очистками возвращает 0.
+    /// Уменьшение now_us не уменьшает last_prune_us.
+    pub fn advance_time(&mut self, now_us: u64) -> usize {
+        if let Some(last) = self.last_prune_us {
+            // При уменьшении now_us очистку не выполняем и last_prune_us не трогаем
+            if now_us < last || now_us - last < PRUNE_INTERVAL_US {
+                return 0;
+            }
+        }
+        self.last_prune_us = Some(now_us);
+        self.owners.prune_expired(now_us)
     }
 
     /// Обработка события корреляции
     ///
     /// События должны поступать в хронологическом порядке.
+    /// Перед обработкой выполняет периодическую очистку устаревших
+    /// владельцев по временной метке события.
     /// Для ETW обновляет таблицу владельцев и возвращает None.
     /// Для Packet возвращает пакет вместе с PID владельца (Option<u32>).
     pub fn process_event(&mut self, event: CorrelationEvent) -> Option<(PacketEvent, Option<u32>)> {
+        let now_us = match &event {
+            CorrelationEvent::Etw(etw) => etw.capture_time_us,
+            CorrelationEvent::Packet(packet) => packet.capture_time_us,
+        };
+        self.advance_time(now_us);
         match event {
             CorrelationEvent::Etw(etw) => {
                 self.owners.observe(&etw);
@@ -298,5 +328,131 @@ mod tests {
             )))
             .expect("пакет должен вернуть результат");
         assert_eq!(result.1, Some(2222));
+    }
+
+    #[test]
+    fn test_prune_on_advance_time() {
+        // Запись удаляется при достижении TTL
+        let key = sample_key();
+        let mut correlator = Correlator::new();
+
+        correlator.process_event(CorrelationEvent::Etw(EtwEvent {
+            flow_key: key,
+            pid: 1111,
+            kind: crate::network::EtwEventKind::Connect,
+            size: 64,
+            capture_time_us: 1_000_000,
+        }));
+
+        // Достижение TTL (120_000_000) — запись удалена
+        assert_eq!(correlator.advance_time(121_000_000), 1);
+
+        // Между очистками возвращает 0
+        assert_eq!(correlator.advance_time(122_000_000), 0);
+    }
+
+    #[test]
+    fn test_automatic_prune_before_event() {
+        // После истечения TTL новая активность может установить
+        // владельца вместо устаревшей записи с PID=0
+        let key = sample_key();
+        let mut correlator = Correlator::new();
+
+        // Connect PID=1111, затем Disconnect — устаревшая запись с PID=0
+        correlator.process_event(CorrelationEvent::Etw(EtwEvent {
+            flow_key: key,
+            pid: 1111,
+            kind: crate::network::EtwEventKind::Connect,
+            size: 64,
+            capture_time_us: 1_000_000,
+        }));
+        correlator.process_event(CorrelationEvent::Etw(EtwEvent {
+            flow_key: key,
+            pid: 1111,
+            kind: crate::network::EtwEventKind::Disconnect,
+            size: 0,
+            capture_time_us: 2_000_000,
+        }));
+
+        // Новый Send после истечения TTL: process_event сначала
+        // очищает устаревшую запись, затем устанавливает нового владельца
+        correlator.process_event(CorrelationEvent::Etw(EtwEvent {
+            flow_key: key,
+            pid: 2222,
+            kind: crate::network::EtwEventKind::Send,
+            size: 64,
+            capture_time_us: 200_000_000,
+        }));
+
+        let result = correlator
+            .process_event(CorrelationEvent::Packet(PacketEvent::new(
+                key,
+                Direction::Inbound,
+                200_500_000,
+                100,
+                50,
+                None,
+            )))
+            .expect("пакет должен вернуть результат");
+        assert_eq!(result.1, Some(2222));
+    }
+
+    #[test]
+    fn test_prune_interval() {
+        // Очистка не выполняется слишком часто,
+        // время последней очистки не уменьшается
+        let key = sample_key();
+        let mut correlator = Correlator::new();
+
+        // Событие в t=0: process_event выполняет первую очистку (таблица пуста),
+        // last_prune_us = 0
+        correlator.process_event(CorrelationEvent::Etw(EtwEvent {
+            flow_key: key,
+            pid: 1111,
+            kind: crate::network::EtwEventKind::Connect,
+            size: 64,
+            capture_time_us: 0,
+        }));
+        assert_eq!(correlator.last_prune_us, Some(0));
+
+        // По истечении интервала очистка выполняется:
+        // возраст записи 120_000_000 >= TTL — запись удалена
+        assert_eq!(correlator.advance_time(120_000_000), 1);
+        assert_eq!(correlator.last_prune_us, Some(120_000_000));
+
+        // Уменьшение now_us игнорируется, last_prune_us остаётся 120_000_000
+        assert_eq!(correlator.advance_time(50_000_000), 0);
+        assert_eq!(correlator.last_prune_us, Some(120_000_000));
+
+        // now_us = 124_000_000: интервал от last_prune_us (4_000_000) не достигнут —
+        // очистка не выполняется.
+        // Если бы last_prune_us уменьшилось до 50_000_000, интервал был бы достигнут
+        // и очистка выполнилась бы.
+        assert_eq!(correlator.advance_time(124_000_000), 0);
+        assert_eq!(correlator.last_prune_us, Some(120_000_000));
+
+        // Новая запись после очистки; process_event в t=125_500_000
+        // выполняет очистку по интервалу (таблица пуста) и устанавливает владельца
+        correlator.process_event(CorrelationEvent::Etw(EtwEvent {
+            flow_key: key,
+            pid: 2222,
+            kind: crate::network::EtwEventKind::Connect,
+            size: 64,
+            capture_time_us: 125_500_000,
+        }));
+        assert_eq!(correlator.last_prune_us, Some(125_500_000));
+
+        // В пределах интервала — очистка не выполняется
+        assert_eq!(correlator.advance_time(129_000_000), 0);
+        assert_eq!(correlator.last_prune_us, Some(125_500_000));
+
+        // По достижении интервала очистка выполняется:
+        // возраст записи 5_000_000 < TTL — запись сохраняется
+        assert_eq!(correlator.advance_time(130_500_000), 0);
+        assert_eq!(correlator.last_prune_us, Some(130_500_000));
+
+        // По истечении TTL запись удаляется
+        assert_eq!(correlator.advance_time(245_500_000), 1);
+        assert_eq!(correlator.last_prune_us, Some(245_500_000));
     }
 }
