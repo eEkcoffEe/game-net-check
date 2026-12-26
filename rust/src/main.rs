@@ -13,6 +13,9 @@ mod target_pids;
 #[cfg(test)]
 mod monitor_core;
 
+#[cfg(test)]
+mod monitor_pipeline;
+
 mod capture;
 mod etw;
 mod interfaces;

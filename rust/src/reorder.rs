@@ -55,6 +55,11 @@ impl ReorderBuffer {
         }
     }
 
+    /// Возвращает безопасную временную границу (watermark)
+    pub fn watermark_us(&self) -> Option<u64> {
+        self.boundary_us
+    }
+
     /// Добавление события в буфер
     ///
     /// Отклоняет LateEvent, если timestamp не больше границы
