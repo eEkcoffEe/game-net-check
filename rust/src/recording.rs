@@ -1,5 +1,8 @@
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::Ipv4Addr;
+
+#[cfg(test)]
+use std::io::Read;
 
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +29,7 @@ pub fn write_recording<W: Write>(recording: &Recording, writer: &mut W) -> Resul
 }
 
 /// Читает захват из потока как JSON, отклоняет неизвестные версии формата
+#[cfg(test)]
 pub fn read_recording<R: Read>(reader: &mut R) -> Result<Recording, String> {
     let recording: Recording = serde_json::from_reader(reader)
         .map_err(|error| format!("Recording read error: {error}"))?;
