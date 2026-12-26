@@ -4,12 +4,14 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::capture::capture_with_callback;
 use crate::etw::{EtwCallback, probe_with_callback};
 use crate::network::{EtwEvent, PacketEvent};
 
 /// Собранный пакет данных от обоих коллекторов
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapturedBatch {
     pub etw_events: Vec<EtwEvent>,
     pub packets: Vec<PacketEvent>,

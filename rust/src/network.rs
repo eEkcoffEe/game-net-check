@@ -2,8 +2,10 @@ use std::fmt;
 use std::hash::Hash;
 use std::net::Ipv4Addr;
 
+use serde::{Deserialize, Serialize};
+
 /// Протокол транспортного уровня
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Protocol {
     Tcp,
     Udp,
@@ -19,14 +21,14 @@ impl fmt::Display for Protocol {
 }
 
 /// Направление передачи данных
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Direction {
     Outbound,
     Inbound,
 }
 
 /// Тип события ETW
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EtwEventKind {
     Send,
     Receive,
@@ -46,7 +48,7 @@ impl fmt::Display for EtwEventKind {
 }
 
 /// Событие ETW
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EtwEvent {
     pub flow_key: FlowKey,
     pub pid: u32,
@@ -75,7 +77,7 @@ impl fmt::Display for Direction {
 }
 
 /// Ключ потока: уникальный идентификатор соединения
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FlowKey {
     pub protocol: Protocol,
     pub local_ip: Ipv4Addr,
@@ -95,7 +97,7 @@ impl fmt::Display for FlowKey {
 }
 
 /// Событие пакета
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PacketEvent {
     pub flow_key: FlowKey,
     pub direction: Direction,

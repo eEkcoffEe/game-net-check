@@ -4,6 +4,9 @@ mod ownership;
 mod tcp_diagnostics;
 mod udp_diagnostics;
 
+#[cfg(test)]
+mod recording;
+
 mod capture;
 mod etw;
 mod interfaces;
