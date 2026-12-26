@@ -42,6 +42,39 @@ struct ProcessSearch {
     last_press: std::time::Instant,
 }
 
+/// Состояние сортировки таблицы соединений.
+#[derive(Clone, Copy, PartialEq)]
+enum SortColumn {
+    Protocol,
+    RemoteIp,
+    Port,
+    Status,
+}
+
+#[derive(Clone, Copy)]
+struct SortState {
+    column: SortColumn,
+    ascending: bool,
+}
+
+impl Default for SortState {
+    fn default() -> Self {
+        Self {
+            column: SortColumn::Protocol,
+            ascending: true,
+        }
+    }
+}
+
+/// Статус потока для сортировки.
+#[derive(Clone, Copy, PartialEq)]
+enum FlowStatus {
+    Incomplete,
+    Problem,
+    Warning,
+    Ok,
+}
+
 impl Default for ProcessSearch {
     fn default() -> Self {
         Self {
@@ -291,6 +324,7 @@ struct App {
     process_index: Option<usize>,
     interface_index: Option<usize>,
     process_search: ProcessSearch,
+    sort_state: SortState,
     running: bool,
     stopping: bool,
     stop: Option<Arc<AtomicBool>>,
@@ -314,6 +348,7 @@ impl App {
             process_index: None,
             interface_index: None,
             process_search: ProcessSearch::default(),
+            sort_state: SortState::default(),
             running: false,
             stopping: false,
             stop: None,
@@ -823,7 +858,13 @@ impl App {
     ) {
         draw_panel(ui, rect, BG, 8, true);
         let detail = box_rect(rect.right() - 34.0, rect.top() + 8.0, 26.0, 26.0);
-        compact_flows_table(ui, snapshot, rect, self.running && !self.stopping);
+        compact_flows_table(
+            ui,
+            snapshot,
+            rect,
+            self.running && !self.stopping,
+            &mut self.sort_state,
+        );
         if action_button(ui, detail, "flow_details", "···", true, ActionStyle::Quiet)
             .on_hover_text("Подробная статистика соединений")
             .clicked()
@@ -1725,6 +1766,7 @@ fn compact_flows_table(
     snapshot: Option<&SnapshotView>,
     rect: egui::Rect,
     running: bool,
+    sort_state: &mut SortState,
 ) {
     let flows = snapshot
         .map(|view| view.flows.as_slice())
@@ -1742,14 +1784,115 @@ fn compact_flows_table(
         .flat_map(|view| view.udp_candidates.iter())
         .map(|candidate| ((candidate.pid, candidate.flow_key), candidate.severity))
         .collect();
+
+    // Определяем статус для каждого потока
+    let flow_statuses: Vec<FlowStatus> = flows
+        .iter()
+        .map(|flow| {
+            let key = (flow.pid, flow.flow_key);
+            if !complete {
+                FlowStatus::Incomplete
+            } else if tcp_keys.contains(&key) {
+                FlowStatus::Problem
+            } else if let Some(severity) = udp_keys.get(&key) {
+                match severity {
+                    UdpSeverity::Strong => FlowStatus::Problem,
+                    UdpSeverity::Warning => FlowStatus::Warning,
+                }
+            } else {
+                FlowStatus::Ok
+            }
+        })
+        .collect();
+
+    // Создаём индексированный вектор для сортировки
+    let mut indexed_flows: Vec<(usize, &FlowStats, FlowStatus)> = flows
+        .iter()
+        .enumerate()
+        .zip(flow_statuses.iter().copied())
+        .map(|((idx, flow), status)| (idx, flow, status))
+        .collect();
+
+    // Сортировка
+    indexed_flows.sort_by(|a, b| {
+        let cmp = match sort_state.column {
+            SortColumn::Protocol => {
+                let proto_a = a.1.flow_key.protocol.to_string();
+                let proto_b = b.1.flow_key.protocol.to_string();
+                proto_a.cmp(&proto_b)
+            }
+            SortColumn::RemoteIp => {
+                // Числовая сортировка IP
+                let ip_a = a.1.flow_key.remote_ip;
+                let ip_b = b.1.flow_key.remote_ip;
+                ip_a.octets().cmp(&ip_b.octets())
+            }
+            SortColumn::Port => a.1.flow_key.remote_port.cmp(&b.1.flow_key.remote_port),
+            SortColumn::Status => {
+                // Аномалии первыми: Problem < Warning < Ok < Incomplete
+                let status_order = |s: FlowStatus| match s {
+                    FlowStatus::Problem => 0,
+                    FlowStatus::Warning => 1,
+                    FlowStatus::Ok => 2,
+                    FlowStatus::Incomplete => 3,
+                };
+                status_order(a.2).cmp(&status_order(b.2))
+            }
+        };
+        if sort_state.ascending {
+            cmp
+        } else {
+            cmp.reverse()
+        }
+    });
+
     let width = (rect.width() - 16.0).max(100.0);
     let header = box_rect(rect.left() + 2.0, rect.top(), width, 42.0);
-    for (column, label) in ["Протокол", "Удалённый IP", "Порт", "Статус"]
-        .into_iter()
-        .enumerate()
-    {
-        table_text(ui, header, column, label, MUTED, 12.0);
+
+    // Кликабельные заголовки с индикатором сортировки
+    let headers = ["Протокол", "Удалённый IP", "Порт", "Статус"];
+    let columns = [
+        SortColumn::Protocol,
+        SortColumn::RemoteIp,
+        SortColumn::Port,
+        SortColumn::Status,
+    ];
+
+    for (col_idx, (column, label)) in columns.iter().zip(headers.iter()).enumerate() {
+        let cell = table_cell(header, col_idx);
+        let response = ui.allocate_rect(cell, egui::Sense::click());
+
+        // Отображаем заголовок с индикатором сортировки
+        let mut display_text = label.to_string();
+        if sort_state.column == *column {
+            display_text.push_str(if sort_state.ascending { " ↑" } else { " ↓" });
+        }
+
+        ui.painter().with_clip_rect(cell).text(
+            egui::pos2(cell.left() + 6.0, cell.center().y),
+            egui::Align2::LEFT_CENTER,
+            &display_text,
+            regular(12.0),
+            if sort_state.column == *column {
+                TEXT
+            } else {
+                MUTED
+            },
+        );
+
+        // Обработка клика
+        if response.clicked() {
+            if sort_state.column == *column {
+                // Меняем направление
+                sort_state.ascending = !sort_state.ascending;
+            } else {
+                // Меняем колонку, сбрасываем направление на ascending
+                sort_state.column = *column;
+                sort_state.ascending = true;
+            }
+        }
     }
+
     row_divider(ui, header);
     let body = box_rect(
         header.left(),
@@ -1761,36 +1904,29 @@ fn compact_flows_table(
     body_ui.set_clip_rect(body.intersect(ui.clip_rect()));
     body_ui.spacing_mut().item_spacing.y = 0.0;
     egui::ScrollArea::vertical().id_salt("compact_flows_scroll").max_height(body.height()).auto_shrink([false, false])
-        .show_rows(&mut body_ui, ROW_HEIGHT, flows.len().max(1), |ui, range| {
-            if flows.is_empty() {
+        .show_rows(&mut body_ui, ROW_HEIGHT, indexed_flows.len().max(1), |ui, range| {
+            if indexed_flows.is_empty() {
                 let (row, _) = ui.allocate_exact_size(egui::vec2(width, ROW_HEIGHT), egui::Sense::hover());
                 paint_text(ui, row.center(), egui::Align2::CENTER_CENTER, if running { "Ожидание сетевых данных…" } else { "Нет данных" }, regular(13.0), MUTED);
                 return;
             }
-            for flow in &flows[range] {
+            for (_, flow, status) in &indexed_flows[range] {
                 let (row, response) = ui.allocate_exact_size(egui::vec2(width, ROW_HEIGHT), egui::Sense::hover());
                 if response.hovered() { ui.painter().rect_filled(row, egui::CornerRadius::same(0), PANEL); }
-                let key = (flow.pid, flow.flow_key);
-                let (status, status_color, badge_bg) = if !complete {
-                    ("Неполные данные", GOLD, GOLD_BG)
-                } else if tcp_keys.contains(&key) {
-                    ("Проблема", RED_TEXT, RED_BG)
-                } else if let Some(severity) = udp_keys.get(&key) {
-                    match severity {
-                        UdpSeverity::Strong => ("Проблема", RED_TEXT, RED_BG),
-                        UdpSeverity::Warning => ("Предупреждение", GOLD, GOLD_BG),
-                    }
-                } else {
-                    ("Без аномалий", GREEN, GREEN_BG)
+                let (status_text, status_color, badge_bg) = match status {
+                    FlowStatus::Incomplete => ("Неполные данные", GOLD, GOLD_BG),
+                    FlowStatus::Problem => ("Проблема", RED_TEXT, RED_BG),
+                    FlowStatus::Warning => ("Предупреждение", GOLD, GOLD_BG),
+                    FlowStatus::Ok => ("Без аномалий", GREEN, GREEN_BG),
                 };
                 table_text(ui, row, 0, &flow.flow_key.protocol.to_string(), TEXT, 13.0);
                 table_text(ui, row, 1, &flow.flow_key.remote_ip.to_string(), if status_color == RED_TEXT { RED_TEXT } else { TEXT }, 13.0);
                 table_text(ui, row, 2, &flow.flow_key.remote_port.to_string(), TEXT, 13.0);
                 let cell = table_cell(row, 3);
-                let badge_width = (status.chars().count() as f32 * 7.4 + 15.0).min((cell.width() - 8.0).max(1.0));
+                let badge_width = (status_text.chars().count() as f32 * 7.4 + 15.0).min((cell.width() - 8.0).max(1.0));
                 let badge = egui::Rect::from_min_size(egui::pos2(cell.left() + 5.0, cell.center().y - 10.0), egui::vec2(badge_width, 20.0));
                 ui.painter().rect_filled(badge, egui::CornerRadius::same(9), badge_bg);
-                ui.painter().with_clip_rect(badge).text(badge.center(), egui::Align2::CENTER_CENTER, status, bold(12.0), status_color);
+                ui.painter().with_clip_rect(badge).text(badge.center(), egui::Align2::CENTER_CENTER, status_text, bold(12.0), status_color);
                 row_divider(ui, row);
                 response.on_hover_text(format!("PID: {}\nЛокальный порт: {}\nИсходящие: {} пакетов, {} байт\nВходящие: {} пакетов, {} байт\nОтсутствие аномалии не гарантирует исправность соединения.", flow.pid, flow.flow_key.local_port, flow.outbound_packets, flow.outbound_bytes, flow.inbound_packets, flow.inbound_bytes));
             }

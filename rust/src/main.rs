@@ -25,17 +25,35 @@ mod recording;
 use std::io::Write;
 use std::process::ExitCode;
 
+/// Отсоединяет консоль от процесса, чтобы GUI не имел постоянно открытой консоли.
+#[cfg(windows)]
+fn free_console() {
+    use windows_sys::Win32::System::Console::FreeConsole;
+    unsafe {
+        FreeConsole();
+    }
+}
+
+#[cfg(not(windows))]
+fn free_console() {
+    // На не-Windows платформах консоль не отсоединяется
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     match args.as_slice() {
-        [] => match gui::run() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("GUI error: {error}");
-                ExitCode::FAILURE
+        [] => {
+            // GUI режим — отсоединяем консоль перед запуском
+            free_console();
+            match gui::run() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("GUI error: {error}");
+                    ExitCode::FAILURE
+                }
             }
-        },
+        }
 
         [arg] if arg == "--interfaces" => match interfaces::get_interfaces() {
             Ok(devices) => {
