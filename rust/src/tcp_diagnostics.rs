@@ -151,6 +151,20 @@ impl TcpDiagnostics {
             .retain(|_, attempt| now_us.saturating_sub(attempt.last_syn_us) < TCP_PRUNE_TTL_US);
         before - self.attempts.len()
     }
+
+    /// Удаляет все попытки указанного PID и освобождает ёмкость.
+    /// Возвращает количество удалённых попыток.
+    /// PID=0 не удаляет попытки, записи остальных PID сохраняются.
+    #[cfg(test)]
+    pub fn remove_pid(&mut self, pid: u32) -> usize {
+        if pid == 0 {
+            return 0;
+        }
+
+        let before = self.attempts.len();
+        self.attempts.retain(|_, attempt| attempt.pid != pid);
+        before.saturating_sub(self.attempts.len())
+    }
 }
 
 /// Ищет незавершённые TCP-попытки соединения целевых PID без ответа.
@@ -386,5 +400,61 @@ mod tests {
         // На границе TTL попытка удаляется и ёмкость освобождается
         assert_eq!(diagnostics.prune_expired(121_000_000), 1);
         assert!(diagnostics.observe(&other_syn_packet(2_000_000), Some(1111), &targets));
+    }
+
+    #[test]
+    fn test_remove_pid_deletes_only_target_pid_and_frees_capacity() {
+        let mut diagnostics = TcpDiagnostics::new(2);
+        let targets = HashSet::from([1111, 2222]);
+
+        // Ёмкость заполняется двумя попытками
+        assert!(diagnostics.observe(&syn_packet(1_000_000), Some(1111), &targets));
+        assert!(diagnostics.observe(&syn_packet(1_200_000), Some(1111), &targets));
+        assert!(diagnostics.observe(&other_syn_packet(1_300_000), Some(2222), &targets));
+        assert!(diagnostics.observe(&other_syn_packet(1_400_000), Some(2222), &targets));
+
+        // Ёмкость занята: новый ключ отклоняется
+        let third_flow = FlowKey {
+            remote_port: 8444,
+            ..sample_key()
+        };
+        assert!(!diagnostics.observe(
+            &PacketEvent::new(
+                third_flow,
+                Direction::Outbound,
+                1_500_000,
+                60,
+                0,
+                Some(0x02)
+            ),
+            Some(1111),
+            &targets,
+        ));
+
+        // PID=0 не удаляет попытки
+        assert_eq!(diagnostics.remove_pid(0), 0);
+
+        // Удаление убирает только попытки указанного PID
+        assert_eq!(diagnostics.remove_pid(1111), 1);
+        let candidates = diagnostics.snapshot(7_000_000);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].pid, 2222);
+        assert_eq!(candidates[0].syn_count, 2);
+        assert_eq!(candidates[0].first_syn_us, 1_300_000);
+        assert_eq!(candidates[0].wait_us, 5_700_000);
+
+        // Ёмкость освобождена: попытка 1111 принимается заново
+        assert!(diagnostics.observe(&syn_packet(2_000_000), Some(1111), &targets));
+        assert!(diagnostics.observe(&syn_packet(2_100_000), Some(1111), &targets));
+        let candidates = diagnostics.snapshot(7_000_000);
+        assert_eq!(candidates.len(), 2);
+        let candidate_1111 = candidates.iter().find(|c| c.pid == 1111).unwrap();
+        assert_eq!(candidate_1111.syn_count, 2);
+        assert_eq!(candidate_1111.first_syn_us, 2_000_000);
+        assert_eq!(candidate_1111.wait_us, 5_000_000);
+
+        // Повторное удаление работает
+        assert_eq!(diagnostics.remove_pid(1111), 1);
+        assert_eq!(diagnostics.snapshot(7_000_000).len(), 1);
     }
 }

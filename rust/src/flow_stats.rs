@@ -130,6 +130,20 @@ impl FlowStatsAccumulator {
         });
         removed
     }
+
+    /// Удаляет все потоки указанного PID и освобождает ёмкость накопителей.
+    /// Возвращает количество удалённых потоков.
+    /// PID=0 не удаляет потоки, записи остальных PID сохраняются.
+    #[cfg(test)]
+    pub fn remove_pid(&mut self, pid: u32) -> usize {
+        if pid == 0 {
+            return 0;
+        }
+
+        let before = self.flows.len();
+        self.flows.retain(|(owner_pid, _), _| *owner_pid != pid);
+        before.saturating_sub(self.flows.len())
+    }
 }
 
 /// Агрегирует коррелированные пакеты по соединениям целевых PID.
@@ -447,5 +461,58 @@ mod tests {
         let snapshot = accumulator.snapshot();
         assert_eq!(snapshot.len(), 1);
         assert_eq!(snapshot[0].last_outbound_us, Some(now + 1_000_000));
+    }
+
+    #[test]
+    fn test_remove_pid_deletes_only_target_pid_and_frees_capacity() {
+        let target_pids: HashSet<u32> = HashSet::from([1111, 2222]);
+        let mut accumulator = FlowStatsAccumulator::new(2);
+
+        assert!(accumulator.observe(
+            &PacketEvent::new(key(8080), Direction::Outbound, 100, 500, 460, None),
+            Some(1111),
+            &target_pids,
+        ));
+        assert!(accumulator.observe(
+            &PacketEvent::new(key(9090), Direction::Outbound, 200, 700, 660, None),
+            Some(2222),
+            &target_pids,
+        ));
+
+        // Ёмкость занята: новый поток отклоняется
+        assert!(!accumulator.observe(
+            &PacketEvent::new(key(8443), Direction::Outbound, 300, 500, 460, None),
+            Some(1111),
+            &target_pids,
+        ));
+
+        // PID=0 не удаляет потоки
+        assert_eq!(accumulator.remove_pid(0), 0);
+        assert_eq!(accumulator.snapshot().len(), 2);
+
+        // Удаление убирает только потоки указанного PID
+        assert_eq!(accumulator.remove_pid(1111), 1);
+        let snapshot = accumulator.snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].pid, 2222);
+        assert_eq!(snapshot[0].outbound_packets, 1);
+        assert_eq!(snapshot[0].outbound_bytes, 700);
+
+        // Ёмкость освобождена: поток 1111 принимается заново
+        assert!(accumulator.observe(
+            &PacketEvent::new(key(8080), Direction::Outbound, 400, 500, 460, None),
+            Some(1111),
+            &target_pids,
+        ));
+        let snapshot = accumulator.snapshot();
+        assert_eq!(snapshot.len(), 2);
+        let flow_1111 = snapshot.iter().find(|f| f.pid == 1111).unwrap();
+        assert_eq!(flow_1111.outbound_packets, 1);
+        assert_eq!(flow_1111.outbound_bytes, 500);
+        assert_eq!(flow_1111.last_outbound_us, Some(400));
+
+        // Повторное удаление работает
+        assert_eq!(accumulator.remove_pid(1111), 1);
+        assert!(accumulator.snapshot().iter().all(|f| f.pid == 2222));
     }
 }

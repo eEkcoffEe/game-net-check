@@ -252,6 +252,20 @@ impl UdpDiagnostics {
             .retain(|_, state| now_us.saturating_sub(state.last_seen_us) < UDP_STATE_TTL_US);
         before - self.states.len()
     }
+
+    /// Удаляет все состояния указанного PID и освобождает ёмкость.
+    /// Возвращает количество удалённых состояний.
+    /// PID=0 не удаляет состояния, записи остальных PID сохраняются.
+    #[cfg(test)]
+    pub fn remove_pid(&mut self, pid: u32) -> usize {
+        if pid == 0 {
+            return 0;
+        }
+
+        let before = self.states.len();
+        self.states.retain(|_, state| state.pid != pid);
+        before.saturating_sub(self.states.len())
+    }
 }
 
 /// TTL состояний для очистки по последней активности
@@ -643,5 +657,74 @@ mod tests {
         // На границе TTL от новой активности запись удаляется
         assert_eq!(diagnostics.prune_expired(2 * UDP_STATE_TTL_US - 1), 1);
         assert!(diagnostics.states.is_empty());
+    }
+
+    #[test]
+    fn test_remove_pid_deletes_only_target_pid_and_frees_capacity() {
+        const PID_B: u32 = 9999;
+        let pids: HashSet<u32> = HashSet::from([TARGET_PID, PID_B]);
+        let other_flow = FlowKey {
+            remote_port: 444,
+            ..key()
+        };
+        let third_flow = FlowKey {
+            remote_port: 445,
+            ..key()
+        };
+        let mut diagnostics = UdpDiagnostics::new(2);
+
+        // Ёмкость заполняется двумя состояниями
+        assert!(diagnostics.observe(&pkt(Direction::Inbound, 0), Some(TARGET_PID), &pids));
+        for i in 0..20 {
+            let t = 500_000 + i * 300_000;
+            assert!(diagnostics.observe(&pkt(Direction::Outbound, t), Some(TARGET_PID), &pids));
+        }
+        assert!(diagnostics.observe(
+            &PacketEvent::new(other_flow, Direction::Inbound, 0, 100, 60, None),
+            Some(PID_B),
+            &pids
+        ));
+        for i in 0..20 {
+            let t = 500_000 + i * 300_000;
+            assert!(diagnostics.observe(
+                &PacketEvent::new(other_flow, Direction::Outbound, t, 100, 60, None),
+                Some(PID_B),
+                &pids
+            ));
+        }
+        assert_eq!(diagnostics.snapshot().len(), 2);
+
+        // Ёмкость занята: новый ключ отклоняется
+        assert!(!diagnostics.observe(
+            &PacketEvent::new(third_flow, Direction::Outbound, 0, 100, 60, None),
+            Some(TARGET_PID),
+            &pids
+        ));
+
+        // PID=0 не удаляет состояния
+        assert_eq!(diagnostics.remove_pid(0), 0);
+        assert_eq!(diagnostics.states.len(), 2);
+
+        // Удаление убирает только состояния указанного PID
+        assert_eq!(diagnostics.remove_pid(TARGET_PID), 1);
+        let candidates = diagnostics.snapshot();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].pid, PID_B);
+        assert_eq!(candidates[0].out_packets, 20);
+        assert_eq!(candidates[0].tail_packets, 20);
+
+        // Ёмкость освобождена: состояние TARGET_PID принимается заново
+        assert!(diagnostics.observe(&pkt(Direction::Inbound, 9_000_000), Some(TARGET_PID), &pids));
+        for i in 0..19 {
+            let t = 9_500_000 + i * 300_000;
+            assert!(diagnostics.observe(&pkt(Direction::Outbound, t), Some(TARGET_PID), &pids));
+        }
+        let state = diagnostics.states.get(&key()).unwrap();
+        assert_eq!(state.pid, TARGET_PID);
+        assert_eq!(state.total_outbound, 19);
+        assert_eq!(state.first_activity_us, 9_000_000);
+
+        // 19 исходящих меньше UDP_MIN_TOTAL_OUTBOUND: кандидата нет
+        assert_eq!(diagnostics.snapshot().len(), 1);
     }
 }
