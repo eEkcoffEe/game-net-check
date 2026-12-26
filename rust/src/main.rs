@@ -2,6 +2,7 @@ mod correlation;
 mod flow_stats;
 mod ownership;
 mod tcp_diagnostics;
+mod udp_diagnostics;
 
 mod capture;
 mod etw;
@@ -252,6 +253,7 @@ fn run_correlation(local_ip: std::net::Ipv4Addr, exe: &str) -> Result<(), String
         .max()
         .unwrap_or(0);
     let tcp_candidates = tcp_diagnostics::detect_tcp_candidates(&correlated, &target_pids, now_us);
+    let udp_candidates = udp_diagnostics::detect_udp_candidates(&correlated, &target_pids);
 
     println!("Target process: {exe}");
     let mut target_pids_sorted: Vec<u32> = target_pids.into_iter().collect();
@@ -306,6 +308,30 @@ fn run_correlation(local_ip: std::net::Ipv4Addr, exe: &str) -> Result<(), String
             candidate.flow_key.remote_port,
             candidate.syn_count,
             candidate.wait_us as f64 / 1_000_000.0
+        );
+    }
+
+    println!();
+    println!("UDP reply-stopped candidates: {}", udp_candidates.len());
+    println!();
+    println!(
+        "PID | Local port | Remote IP | Remote port | Out packets | Tail packets | Tail seconds | Severity"
+    );
+    for candidate in udp_candidates.iter().take(20) {
+        let severity = match candidate.severity {
+            udp_diagnostics::UdpSeverity::Warning => "Warning",
+            udp_diagnostics::UdpSeverity::Strong => "Strong",
+        };
+        println!(
+            "{} | {} | {} | {} | {} | {} | {:.3} | {}",
+            candidate.pid,
+            candidate.flow_key.local_port,
+            candidate.flow_key.remote_ip,
+            candidate.flow_key.remote_port,
+            candidate.out_packets,
+            candidate.tail_packets,
+            candidate.tail_us as f64 / 1_000_000.0,
+            severity
         );
     }
 
