@@ -1,6 +1,9 @@
 #[cfg(test)]
 mod ownership;
 
+#[cfg(test)]
+mod correlation;
+
 mod capture;
 mod etw;
 mod interfaces;
