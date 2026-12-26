@@ -10,6 +10,9 @@ mod reorder;
 #[cfg(test)]
 mod target_pids;
 
+#[cfg(test)]
+mod monitor_core;
+
 mod capture;
 mod etw;
 mod interfaces;
