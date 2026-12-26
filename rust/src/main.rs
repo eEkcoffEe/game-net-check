@@ -7,6 +7,7 @@ mod correlation;
 mod capture;
 mod etw;
 mod interfaces;
+mod live_capture;
 mod network;
 mod processes;
 
@@ -127,9 +128,34 @@ fn main() -> ExitCode {
             }
         },
 
+        [arg, ip] if arg == "--capture-batch" => match ip.parse::<std::net::Ipv4Addr>() {
+            Ok(local_ip) => {
+                println!("Capturing batch for {local_ip}...");
+                println!("Duration: 10 seconds");
+
+                match live_capture::collect_batch(local_ip, std::time::Duration::from_secs(10)) {
+                    Ok(batch) => {
+                        println!("ETW events collected: {}", batch.etw_events.len());
+                        println!("Npcap packets collected: {}", batch.packets.len());
+                        println!("ETW events dropped: {}", batch.dropped_etw);
+                        println!("Npcap packets dropped: {}", batch.dropped_packets);
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!("Capture batch error: {error}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("Invalid IPv4 address: {error}");
+                ExitCode::FAILURE
+            }
+        },
+
         _ => {
             eprintln!(
-                "Usage: game-net-check [--interfaces] [--processes] [--capture IPv4] [--etw [IPv4]] [--etw-callback IPv4]"
+                "Usage: game-net-check [--interfaces] [--processes] [--capture IPv4] [--etw [IPv4]] [--etw-callback IPv4] [--capture-batch IPv4]"
             );
             ExitCode::FAILURE
         }
