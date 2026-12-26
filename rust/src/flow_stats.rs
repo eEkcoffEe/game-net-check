@@ -53,6 +53,11 @@ impl FlowStats {
     }
 }
 
+/// Срок жизни записи о потоке без активности (120 секунд в микросекундах).
+/// Пока непрерывный мониторинг не интегрирован, используется только в тестах.
+#[cfg(test)]
+pub const FLOW_STATS_TTL_US: u64 = 120_000_000;
+
 /// Накопительная статистика по соединениям для непрерывного мониторинга.
 ///
 /// Ключом является пара (PID, FlowKey). Пакеты с неизвестным PID и PID,
@@ -101,6 +106,29 @@ impl FlowStatsAccumulator {
     /// Текущая статистика без сброса накопленных данных
     pub fn snapshot(&self) -> Vec<FlowStats> {
         self.flows.values().cloned().collect()
+    }
+
+    /// Удаляет потоки, последняя активность которых старше TTL.
+    ///
+    /// Последняя активность потока — максимальная из last_outbound_us и
+    /// last_inbound_us. Записи с будущими временными метками сохраняются
+    /// (saturating_sub даёт возраст 0). Возвращает число удалённых потоков.
+    #[cfg(test)]
+    pub fn prune_expired(&mut self, now_us: u64) -> usize {
+        let mut removed = 0;
+        self.flows.retain(|_, stats| {
+            let last_us = stats
+                .last_outbound_us
+                .max(stats.last_inbound_us)
+                .unwrap_or(now_us);
+            if now_us.saturating_sub(last_us) >= FLOW_STATS_TTL_US {
+                removed += 1;
+                false
+            } else {
+                true
+            }
+        });
+        removed
     }
 }
 
@@ -324,5 +352,100 @@ mod tests {
         assert_eq!(snapshot[0].flow_key, key(8080));
         assert_eq!(snapshot[0].outbound_packets, 2);
         assert_eq!(snapshot[0].outbound_bytes, 1200);
+    }
+
+    #[test]
+    fn test_prune_uses_latest_direction() {
+        let target_pids: HashSet<u32> = [1111].into_iter().collect();
+        let mut accumulator = FlowStatsAccumulator::new(4);
+
+        // Исходящий пакет со старым timestamp
+        assert!(accumulator.observe(
+            &PacketEvent::new(key(8080), Direction::Outbound, 1_000, 500, 460, None),
+            Some(1111),
+            &target_pids,
+        ));
+        // Входящий пакет с более поздним timestamp
+        assert!(accumulator.observe(
+            &PacketEvent::new(key(8080), Direction::Inbound, 2_000, 1500, 1460, None),
+            Some(1111),
+            &target_pids,
+        ));
+
+        // Возраст последней активности (входящей, t=2000) равен TTL-1 → сохраняем
+        let now = 2_000 + FLOW_STATS_TTL_US - 1;
+        assert_eq!(accumulator.prune_expired(now), 0);
+        assert_eq!(accumulator.snapshot().len(), 1);
+
+        // Возраст исходящей активности (t=1000) достиг бы TTL,
+        // но более поздняя входящая активность сохраняет поток
+        let now2 = 1_000 + FLOW_STATS_TTL_US;
+        assert_eq!(accumulator.prune_expired(now2), 0);
+        assert_eq!(accumulator.snapshot().len(), 1);
+
+        // Возраст последней активности (входящей) превышает TTL → удаляем
+        let now3 = 2_000 + FLOW_STATS_TTL_US;
+        assert_eq!(accumulator.prune_expired(now3), 1);
+        assert!(accumulator.snapshot().is_empty());
+    }
+
+    #[test]
+    fn test_prune_expired_and_reuse_capacity() {
+        let target_pids: HashSet<u32> = [1111].into_iter().collect();
+        let mut accumulator = FlowStatsAccumulator::new(1);
+
+        assert!(accumulator.observe(
+            &PacketEvent::new(key(8080), Direction::Outbound, 0, 500, 460, None),
+            Some(1111),
+            &target_pids,
+        ));
+
+        // Ёмкость занята: новый поток отклоняется
+        assert!(!accumulator.observe(
+            &PacketEvent::new(key(9090), Direction::Outbound, 0, 500, 460, None),
+            Some(1111),
+            &target_pids,
+        ));
+
+        // Возраст последней активности ровно равен TTL → удаляем
+        assert_eq!(accumulator.prune_expired(FLOW_STATS_TTL_US), 1);
+        assert!(accumulator.snapshot().is_empty());
+
+        // Ёмкость освобождена: новый поток принимается
+        assert!(accumulator.observe(
+            &PacketEvent::new(key(9090), Direction::Outbound, 100, 700, 660, None),
+            Some(1111),
+            &target_pids,
+        ));
+        let snapshot = accumulator.snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].flow_key, key(9090));
+    }
+
+    #[test]
+    fn test_prune_future_timestamp() {
+        let target_pids: HashSet<u32> = [1111].into_iter().collect();
+        let mut accumulator = FlowStatsAccumulator::new(4);
+        let now = 5_000_000_000;
+
+        // Пакет с будущей временной меткой
+        assert!(accumulator.observe(
+            &PacketEvent::new(
+                key(8080),
+                Direction::Outbound,
+                now + 1_000_000,
+                500,
+                460,
+                None,
+            ),
+            Some(1111),
+            &target_pids,
+        ));
+
+        // Будущая метка даёт возраст 0 (saturating_sub) → запись сохраняется
+        assert_eq!(accumulator.prune_expired(now), 0);
+        let snapshot = accumulator.snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].last_outbound_us, Some(now + 1_000_000));
     }
 }
