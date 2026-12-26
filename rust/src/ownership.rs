@@ -3,6 +3,7 @@ use std::collections::HashMap;
 
 /// Время жизни владельца потока в микросекундах (120 секунд)
 const FLOW_OWNER_TTL_US: u64 = 120_000_000;
+const MAX_FLOW_OWNERS: usize = 16_384;
 
 /// Таблица владельцев сетевых соединений
 pub struct FlowOwners {
@@ -53,7 +54,7 @@ impl FlowOwners {
                     *last_ts = timestamp;
                 }
             }
-        } else if event.kind != EtwEventKind::Disconnect {
+        } else if event.kind != EtwEventKind::Disconnect && self.owners.len() < MAX_FLOW_OWNERS {
             self.owners.insert(*key, (event.pid, timestamp));
         }
     }
@@ -591,5 +592,113 @@ mod tests {
         // Запись с timestamp > now_us должна сохраниться (возраст отрицательный)
         assert_eq!(removed, 0);
         assert_eq!(owners.owner(&key), Some(1111));
+    }
+
+    #[test]
+    fn test_max_flow_owners_limit() {
+        let mut owners = FlowOwners::new();
+
+        for i in 0..MAX_FLOW_OWNERS {
+            let key = FlowKey {
+                local_port: (10000 + i) as u16,
+                ..sample_key(Protocol::Tcp)
+            };
+
+            owners.observe(&event(key, 1111, EtwEventKind::Connect, 1_000_000));
+        }
+
+        assert_eq!(owners.owners.len(), MAX_FLOW_OWNERS);
+
+        let extra_key = FlowKey {
+            local_port: 30000,
+            ..sample_key(Protocol::Tcp)
+        };
+
+        owners.observe(&event(extra_key, 2222, EtwEventKind::Connect, 2_000_000));
+
+        assert_eq!(owners.owners.len(), MAX_FLOW_OWNERS);
+        assert!(!owners.owners.contains_key(&extra_key));
+    }
+
+    #[test]
+    fn test_update_existing_owner() {
+        let mut owners = FlowOwners::new();
+        for i in 0..MAX_FLOW_OWNERS {
+            let key = FlowKey {
+                protocol: Protocol::Tcp,
+                local_ip: std::net::Ipv4Addr::new(127, 0, 0, 1),
+                local_port: (10000 + i) as u16,
+                remote_ip: std::net::Ipv4Addr::new(93, 184, 216, 34),
+                remote_port: 443,
+            };
+            owners.observe(&EtwEvent {
+                flow_key: key,
+                pid: 1111,
+                kind: EtwEventKind::Connect,
+                size: 64,
+                capture_time_us: 1_000_000,
+            });
+        }
+
+        let target_key = FlowKey {
+            protocol: Protocol::Tcp,
+            local_ip: std::net::Ipv4Addr::new(127, 0, 0, 1),
+            local_port: 10000,
+            remote_ip: std::net::Ipv4Addr::new(93, 184, 216, 34),
+            remote_port: 443,
+        };
+
+        owners.observe(&EtwEvent {
+            flow_key: target_key,
+            pid: 2222,
+            kind: EtwEventKind::Connect,
+            size: 64,
+            capture_time_us: 2_000_000,
+        });
+
+        assert_eq!(owners.owner(&target_key), Some(2222));
+        assert_eq!(owners.owners.len(), MAX_FLOW_OWNERS);
+    }
+
+    #[test]
+    fn test_prune_and_reinsert() {
+        let mut owners = FlowOwners::new();
+        for i in 0..MAX_FLOW_OWNERS {
+            let key = FlowKey {
+                protocol: Protocol::Tcp,
+                local_ip: std::net::Ipv4Addr::new(127, 0, 0, 1),
+                local_port: (10000 + i) as u16,
+                remote_ip: std::net::Ipv4Addr::new(93, 184, 216, 34),
+                remote_port: 443,
+            };
+            owners.observe(&EtwEvent {
+                flow_key: key,
+                pid: 1111,
+                kind: EtwEventKind::Connect,
+                size: 64,
+                capture_time_us: 1_000_000,
+            });
+        }
+
+        let removed = owners.prune_expired(121_000_000);
+        assert_eq!(removed, MAX_FLOW_OWNERS);
+        assert_eq!(owners.owners.len(), 0);
+
+        let new_key = FlowKey {
+            protocol: Protocol::Tcp,
+            local_ip: std::net::Ipv4Addr::new(127, 0, 0, 1),
+            local_port: 30000,
+            remote_ip: std::net::Ipv4Addr::new(93, 184, 216, 34),
+            remote_port: 443,
+        };
+        owners.observe(&EtwEvent {
+            flow_key: new_key,
+            pid: 3333,
+            kind: EtwEventKind::Connect,
+            size: 64,
+            capture_time_us: 122_000_000,
+        });
+
+        assert_eq!(owners.owner(&new_key), Some(3333));
     }
 }
