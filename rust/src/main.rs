@@ -21,6 +21,7 @@ mod live_monitor;
 mod network;
 mod processes;
 mod recording;
+mod settings;
 
 use std::io::Write;
 use std::process::ExitCode;

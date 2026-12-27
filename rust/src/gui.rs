@@ -13,6 +13,7 @@ use crate::interfaces;
 use crate::live_monitor::{LiveMonitorSnapshot, run_live_monitor};
 use crate::network::{FlowKey, Protocol};
 use crate::processes;
+use crate::settings::{GitSettings, check_git_connection, load_settings, save_settings};
 use crate::tcp_diagnostics::TcpCandidate;
 use crate::udp_diagnostics::{UdpCandidate, UdpSeverity};
 
@@ -358,6 +359,11 @@ struct App {
     flow_details: bool,
     candidate_details: bool,
     show_udp_details: bool,
+    show_git_settings: bool,
+    git_settings: GitSettings,
+    git_settings_loaded: bool,
+    git_check_message: Option<(String, bool)>, // (message, is_success)
+    git_checking: bool,
     icon_texture: Option<egui::TextureHandle>,
 }
 
@@ -383,9 +389,24 @@ impl App {
             flow_details: false,
             candidate_details: false,
             show_udp_details: false,
+            show_git_settings: false,
+            git_settings: GitSettings::default(),
+            git_settings_loaded: false,
+            git_check_message: None,
+            git_checking: false,
             icon_texture: None,
         };
         app.refresh_lists();
+        // Загружаем настройки при запуске
+        match load_settings() {
+            Ok(settings) => {
+                app.git_settings = settings;
+                app.git_settings_loaded = true;
+            }
+            Err(error) => {
+                app.git_check_message = Some((error, false));
+            }
+        }
         app
     }
 
@@ -1242,6 +1263,76 @@ impl App {
                 });
             });
     }
+
+    fn git_settings_window(&mut self, ctx: &egui::Context) {
+        if !self.show_git_settings {
+            return;
+        }
+        let mut check_result: Option<Result<String, String>> = None;
+        let mut save_result: Option<Result<(), String>> = None;
+        egui::Window::new("Настройки Git")
+            .open(&mut self.show_git_settings)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(480.0)
+            .show(ctx, |ui| {
+                ui.label("URL репозитория:");
+                ui.text_edit_singleline(&mut self.git_settings.repo_url);
+                ui.add_space(8.0);
+                ui.label("Ветка:");
+                ui.text_edit_singleline(&mut self.git_settings.branch);
+                ui.add_space(8.0);
+                ui.label("Файл подсетей:");
+                ui.text_edit_singleline(&mut self.git_settings.subnets_file);
+                ui.add_space(8.0);
+                ui.label("Файл доменов:");
+                ui.text_edit_singleline(&mut self.git_settings.domains_file);
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let check_button = ui.add_enabled(
+                        !self.git_checking,
+                        egui::Button::new("Проверить соединение"),
+                    );
+                    if check_button.clicked() {
+                        self.git_check_message = Some(("Проверка...".to_string(), false));
+                        let settings = self.git_settings.clone();
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        std::thread::spawn(move || {
+                            let result = check_git_connection(&settings);
+                            let _ = tx.send(result);
+                        });
+                        match rx.recv_timeout(std::time::Duration::from_secs(15)) {
+                            Ok(result) => {
+                                check_result = Some(result);
+                            }
+                            Err(_) => {
+                                check_result =
+                                    Some(Err("Таймаут подключения (15 секунд)".to_string()));
+                            }
+                        }
+                    }
+                    if ui.button("Сохранить").clicked() {
+                        save_result = Some(save_settings(&self.git_settings));
+                    }
+                });
+                if let Some(result) = check_result {
+                    self.git_check_message = Some(match result {
+                        Ok(message) => (format!("Соединение доступно: {message}"), true),
+                        Err(message) => (message, false),
+                    });
+                }
+                if let Some(result) = save_result {
+                    self.git_check_message = Some(match result {
+                        Ok(()) => ("Настройки сохранены".to_string(), true),
+                        Err(message) => (message, false),
+                    });
+                }
+                if let Some((msg, success)) = &self.git_check_message {
+                    ui.add_space(8.0);
+                    ui.colored_label(if *success { GREEN } else { RED_TEXT }, msg);
+                }
+            });
+    }
 }
 
 impl eframe::App for App {
@@ -1263,7 +1354,13 @@ impl eframe::App for App {
                 let window = ui.max_rect();
                 let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
                 draw_panel(ui, window, BG, if maximized { 0 } else { 12 }, true);
-                title_bar(ui, ctx, window, self.icon_texture.as_ref());
+                title_bar(
+                    ui,
+                    ctx,
+                    window,
+                    self.icon_texture.as_ref(),
+                    &mut self.show_git_settings,
+                );
                 self.controls(ui, ctx, window, view);
                 stats_cards(ui, window, view);
                 // Эталон 768 × 680. При увеличении окна растёт только таблица.
@@ -1284,6 +1381,7 @@ impl eframe::App for App {
             });
         self.detail_windows(ctx, view);
         self.export_dialog(ctx);
+        self.git_settings_window(ctx);
     }
 }
 
@@ -1539,12 +1637,13 @@ fn title_bar(
     ctx: &egui::Context,
     window: egui::Rect,
     icon_texture: Option<&egui::TextureHandle>,
+    show_git_settings: &mut bool,
 ) {
     let y = window.top();
     let x = window.left();
     let r = window.right();
     let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
-    let drag_rect = box_rect(x + 10.0, y + 6.0, window.width() - 86.0, 47.0);
+    let drag_rect = box_rect(x + 10.0, y + 6.0, window.width() - 140.0, 47.0);
     let drag = ui.interact(
         drag_rect,
         ui.id().with("window_drag"),
@@ -1571,6 +1670,27 @@ fn title_bar(
         bold(16.0),
         TEXT,
     );
+
+    // Кнопка Git в заголовке окна
+    let git_rect = box_rect(r - 120.0, y + 13.0, 50.0, 25.0);
+    let git_resp = ui
+        .interact(git_rect, ui.id().with("git_settings"), egui::Sense::click())
+        .on_hover_text("Настройки Git");
+    if git_resp.hovered() {
+        draw_panel(ui, git_rect, PANEL, 4, false);
+    }
+    paint_text(
+        ui,
+        egui::pos2(git_rect.center().x, git_rect.center().y),
+        egui::Align2::CENTER_CENTER,
+        "⚙ Git",
+        bold(12.0),
+        TEXT,
+    );
+    if git_resp.clicked() {
+        *show_git_settings = !*show_git_settings;
+    }
+
     ui.painter().line_segment(
         [
             egui::pos2(x + 12.0, y + 55.0),
