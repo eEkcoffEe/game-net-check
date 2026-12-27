@@ -1291,37 +1291,42 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .default_width(480.0)
+            .min_width(480.0)
+            .max_width(480.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(PANEL)
+                    .inner_margin(egui::Margin::same(12)),
+            )
             .show(ctx, |ui| {
-                ui.add_space(12.0);
-                ui.label("URL репозитория");
-                ui.add_sized(
-                    egui::vec2(ui.available_width(), 30.0),
-                    egui::TextEdit::singleline(&mut self.git_settings.repo_url),
-                );
-                ui.add_space(8.0);
-                ui.label("Ветка");
-                ui.add_sized(
-                    egui::vec2(ui.available_width(), 30.0),
-                    egui::TextEdit::singleline(&mut self.git_settings.branch),
-                );
-                ui.add_space(8.0);
+                // Фиксируем ширину содержимого, а не только начальный размер окна.
+                ui.set_width(480.0);
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
+                ui.spacing_mut().interact_size.y = 30.0;
+                ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+
+                git_settings_field(ui, "URL репозитория", &mut self.git_settings.repo_url);
+                ui.add_space(3.0);
+                git_settings_field(ui, "Ветка", &mut self.git_settings.branch);
+                ui.add_space(3.0);
                 ui.columns(2, |columns| {
-                    columns[0].label("Файл подсетей");
-                    columns[0].add_sized(
-                        egui::vec2(columns[0].available_width(), 30.0),
-                        egui::TextEdit::singleline(&mut self.git_settings.subnets_file),
+                    git_settings_field(
+                        &mut columns[0],
+                        "Файл подсетей",
+                        &mut self.git_settings.subnets_file,
                     );
-                    columns[1].label("Файл доменов");
-                    columns[1].add_sized(
-                        egui::vec2(columns[1].available_width(), 30.0),
-                        egui::TextEdit::singleline(&mut self.git_settings.domains_file),
+                    git_settings_field(
+                        &mut columns[1],
+                        "Файл доменов",
+                        &mut self.git_settings.domains_file,
                     );
                 });
-                ui.add_space(12.0);
+                ui.add_space(7.0);
                 ui.horizontal(|ui| {
                     let check_button = ui.add_enabled(
                         !self.git_checking,
-                        egui::Button::new("🔍 Проверить").min_size(egui::vec2(0.0, 30.0)),
+                        egui::Button::new("🔍 Проверить").min_size(egui::vec2(118.0, 30.0)),
                     );
                     if check_button.clicked() {
                         self.git_check_message = Some(("Проверка...".to_string(), false));
@@ -1343,9 +1348,11 @@ impl App {
                     }
                     let sync_button = ui.add_enabled(
                         !self.git_syncing,
-                        egui::Button::new("🔄 Обновить").min_size(egui::vec2(0.0, 30.0)),
+                        egui::Button::new("🔄 Обновить").min_size(egui::vec2(112.0, 30.0)),
                     );
                     if sync_button.clicked() {
+                        // Результат синхронизации отображается только в одном блоке.
+                        self.git_check_message = None;
                         self.git_syncing = true;
                         let settings = self.git_settings.clone();
                         let (tx, rx) = std::sync::mpsc::channel();
@@ -1369,16 +1376,23 @@ impl App {
                             }
                         }
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let save_button = ui.add(
-                            egui::Button::new("💾 Сохранить")
-                                .min_size(egui::vec2(0.0, 30.0))
+                    // Занимаем остаток строки: синяя кнопка всегда справа.
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), 30.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            let save_button = ui.add(
+                                egui::Button::new(
+                                    egui::RichText::new("💾 Сохранить").color(egui::Color32::WHITE),
+                                )
+                                .min_size(egui::vec2(124.0, 30.0))
                                 .fill(BLUE),
-                        );
-                        if save_button.clicked() {
-                            save_result = Some(save_settings(&self.git_settings));
-                        }
-                    });
+                            );
+                            if save_button.clicked() {
+                                save_result = Some(save_settings(&self.git_settings));
+                            }
+                        },
+                    );
                 });
                 if let Some(result) = check_result {
                     self.git_check_message = Some(match result {
@@ -1404,13 +1418,11 @@ impl App {
                     });
                 }
                 if let Some((msg, success)) = &self.git_check_message {
-                    ui.add_space(8.0);
                     ui.colored_label(if *success { GREEN } else { RED_TEXT }, msg);
                 }
-                // Показываем статус синхронизации
-                ui.add_space(12.0);
+                ui.add_space(3.0);
                 ui.separator();
-                ui.add_space(8.0);
+                ui.add_space(3.0);
                 match &self.git_sync_state.status {
                     SyncStatus::NotSynced => {
                         ui.colored_label(MUTED, "Репозиторий не синхронизирован");
@@ -1419,85 +1431,98 @@ impl App {
                         ui.colored_label(GOLD, "Синхронизация...");
                     }
                     SyncStatus::Success => {
-                        ui.colored_label(GREEN, "✓ Синхронизировано");
+                        ui.label(
+                            egui::RichText::new("✓ Синхронизировано")
+                                .color(GREEN)
+                                .strong(),
+                        );
                         ui.horizontal(|ui| {
-                            ui.label(format!("Подсети: {}", self.git_sync_state.subnets.len()));
-                            ui.label(format!("Домены: {}", self.git_sync_state.domains.len()));
+                            ui.label(egui::RichText::new("Подсети:").color(MUTED));
+                            ui.strong(self.git_sync_state.subnets.len().to_string());
+                            ui.add_space(12.0);
+                            ui.label(egui::RichText::new("Домены:").color(MUTED));
+                            ui.strong(self.git_sync_state.domains.len().to_string());
                         });
                         if let Some(timestamp) = self.git_sync_state.last_sync {
                             let datetime = format_timestamp_local(timestamp);
-                            ui.label(format!("Последнее обновление: {datetime}"));
+                            ui.label(
+                                egui::RichText::new(format!("Последнее обновление: {datetime}"))
+                                    .color(MUTED)
+                                    .size(12.0),
+                            );
                         }
                     }
                     SyncStatus::Error(msg) => {
                         ui.colored_label(RED_TEXT, format!("Ошибка: {msg}"));
                     }
                 }
-                ui.add_space(12.0);
             });
     }
 }
 
-/// Форматирует Unix timestamp в локальное время ДД.ММ.ГГГГ ЧЧ:ММ.
+/// Подпись над полем и ширина, равная ширине доступной колонки.
+fn git_settings_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
+    ui.label(egui::RichText::new(label).color(MUTED));
+    ui.add_sized(
+        egui::vec2(ui.available_width(), 30.0),
+        egui::TextEdit::singleline(value)
+            .desired_width(f32::INFINITY)
+            .margin(egui::Margin::symmetric(8, 5)),
+    );
+}
+
+/// Форматирует Unix timestamp в локальном часовом поясе Windows.
+/// Используем уже подключённые типы Win32; дополнительных crates не нужно.
+#[cfg(windows)]
 fn format_timestamp_local(timestamp: u64) -> String {
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
-    let datetime = SystemTime::UNIX_EPOCH + Duration::from_secs(timestamp);
-    let duration = datetime.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let secs = duration.as_secs();
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
 
-    // Простое форматирование без внешних зависимостей
-    let days = secs / 86400;
-    let hours = (secs % 86400) / 3600;
-    let minutes = (secs % 3600) / 60;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        #[link_name = "FileTimeToSystemTime"]
+        fn file_time_to_system_time(file_time: *const FILETIME, utc: *mut SYSTEMTIME) -> i32;
 
-    // Приблизительное вычисление даты (упрощённо)
-    let mut year = 1970;
-    let mut remaining_days = days;
-    loop {
-        let days_in_year = if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) {
-            366
-        } else {
-            365
-        };
-        if remaining_days < days_in_year {
-            break;
-        }
-        remaining_days -= days_in_year;
-        year += 1;
+        #[link_name = "SystemTimeToTzSpecificLocalTimeEx"]
+        fn utc_to_local_time(
+            time_zone: *const std::ffi::c_void,
+            utc: *const SYSTEMTIME,
+            local: *mut SYSTEMTIME,
+        ) -> i32;
     }
 
-    let days_in_months = [
-        31,
-        if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) {
-            29
-        } else {
-            28
-        },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    let mut month = 1;
-    for &days_in_month in days_in_months.iter() {
-        if remaining_days < days_in_month {
-            break;
-        }
-        remaining_days -= days_in_month;
-        month += 1;
+    // FILETIME: интервалы по 100 нс с 01.01.1601; Unix: секунды с 01.01.1970.
+    let Some(ticks) = timestamp
+        .checked_add(11_644_473_600)
+        .and_then(|seconds| seconds.checked_mul(10_000_000))
+    else {
+        return "Недоступно".to_string();
+    };
+    let file_time = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+
+    // SAFETY: указатели ссылаются на инициализированные структуры Win32.
+    // NULL в первом аргументе означает системный часовой пояс.
+    let converted = unsafe {
+        file_time_to_system_time(&file_time, &mut utc) != 0
+            && utc_to_local_time(std::ptr::null(), &utc, &mut local) != 0
+    };
+    if !converted {
+        return "Недоступно".to_string();
     }
-    let day = remaining_days + 1;
 
     format!(
-        "{:02}.{:02}.{} {:02}:{:02}",
-        day, month, year, hours, minutes
+        "{:02}.{:02}.{:04} {:02}:{:02}",
+        local.wDay, local.wMonth, local.wYear, local.wHour, local.wMinute
     )
+}
+
+#[cfg(not(windows))]
+fn format_timestamp_local(_timestamp: u64) -> String {
+    "Недоступно".to_string()
 }
 
 impl eframe::App for App {
