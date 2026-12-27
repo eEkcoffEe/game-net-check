@@ -1379,6 +1379,7 @@ dependencies = [
 name = "game-net-check"
 version = "3.0.0-dev"
 dependencies = [
+ "anyhow",
  "eframe",
  "ferrisetw",
  "image",

@@ -9,6 +9,7 @@ use std::time::Duration;
 use eframe::egui;
 
 use crate::flow_stats::FlowStats;
+use crate::git_repository::{GitSyncState, SyncStatus, sync_repository};
 use crate::interfaces;
 use crate::live_monitor::{LiveMonitorSnapshot, run_live_monitor};
 use crate::network::{FlowKey, Protocol};
@@ -364,6 +365,8 @@ struct App {
     git_settings_loaded: bool,
     git_check_message: Option<(String, bool)>, // (message, is_success)
     git_checking: bool,
+    git_sync_state: GitSyncState,
+    git_syncing: bool,
     icon_texture: Option<egui::TextureHandle>,
 }
 
@@ -394,6 +397,8 @@ impl App {
             git_settings_loaded: false,
             git_check_message: None,
             git_checking: false,
+            git_sync_state: GitSyncState::new(),
+            git_syncing: false,
             icon_texture: None,
         };
         app.refresh_lists();
@@ -985,13 +990,23 @@ impl App {
                             egui::vec2(list_rect.width() - 12.0, 28.0),
                             egui::Sense::hover(),
                         );
+                        // Три статуса: "Уже в Git", "Новый", "Не проверен"
+                        let in_git = self.git_sync_state.is_ip_in_rules(ip);
+                        let synced = self.git_sync_state.status == SyncStatus::Success;
+                        let (display_ip, color) = if in_git {
+                            (format!("{ip} [Уже в Git]"), GREEN)
+                        } else if synced {
+                            (format!("{ip} [Новый]"), GOLD)
+                        } else {
+                            (format!("{ip} [Не проверен]"), MUTED)
+                        };
                         paint_text(
                             ui,
                             line.left_center(),
                             egui::Align2::LEFT_CENTER,
-                            ip,
+                            display_ip,
                             regular(14.0),
-                            TEXT,
+                            color,
                         );
                     }
                 }
@@ -1270,28 +1285,43 @@ impl App {
         }
         let mut check_result: Option<Result<String, String>> = None;
         let mut save_result: Option<Result<(), String>> = None;
+        let mut sync_result: Option<Result<GitSyncState, String>> = None;
         egui::Window::new("Настройки Git")
             .open(&mut self.show_git_settings)
             .collapsible(false)
             .resizable(false)
             .default_width(480.0)
             .show(ctx, |ui| {
-                ui.label("URL репозитория:");
-                ui.text_edit_singleline(&mut self.git_settings.repo_url);
+                ui.add_space(12.0);
+                ui.label("URL репозитория");
+                ui.add_sized(
+                    egui::vec2(ui.available_width(), 30.0),
+                    egui::TextEdit::singleline(&mut self.git_settings.repo_url),
+                );
                 ui.add_space(8.0);
-                ui.label("Ветка:");
-                ui.text_edit_singleline(&mut self.git_settings.branch);
+                ui.label("Ветка");
+                ui.add_sized(
+                    egui::vec2(ui.available_width(), 30.0),
+                    egui::TextEdit::singleline(&mut self.git_settings.branch),
+                );
                 ui.add_space(8.0);
-                ui.label("Файл подсетей:");
-                ui.text_edit_singleline(&mut self.git_settings.subnets_file);
-                ui.add_space(8.0);
-                ui.label("Файл доменов:");
-                ui.text_edit_singleline(&mut self.git_settings.domains_file);
+                ui.columns(2, |columns| {
+                    columns[0].label("Файл подсетей");
+                    columns[0].add_sized(
+                        egui::vec2(columns[0].available_width(), 30.0),
+                        egui::TextEdit::singleline(&mut self.git_settings.subnets_file),
+                    );
+                    columns[1].label("Файл доменов");
+                    columns[1].add_sized(
+                        egui::vec2(columns[1].available_width(), 30.0),
+                        egui::TextEdit::singleline(&mut self.git_settings.domains_file),
+                    );
+                });
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     let check_button = ui.add_enabled(
                         !self.git_checking,
-                        egui::Button::new("Проверить соединение"),
+                        egui::Button::new("🔍 Проверить").min_size(egui::vec2(0.0, 30.0)),
                     );
                     if check_button.clicked() {
                         self.git_check_message = Some(("Проверка...".to_string(), false));
@@ -1311,15 +1341,61 @@ impl App {
                             }
                         }
                     }
-                    if ui.button("Сохранить").clicked() {
-                        save_result = Some(save_settings(&self.git_settings));
+                    let sync_button = ui.add_enabled(
+                        !self.git_syncing,
+                        egui::Button::new("🔄 Обновить").min_size(egui::vec2(0.0, 30.0)),
+                    );
+                    if sync_button.clicked() {
+                        self.git_syncing = true;
+                        let settings = self.git_settings.clone();
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        std::thread::spawn(move || {
+                            let result = sync_repository(
+                                &settings.repo_url,
+                                &settings.branch,
+                                &settings.subnets_file,
+                                &settings.domains_file,
+                            )
+                            .map_err(|e| e.to_string());
+                            let _ = tx.send(result);
+                        });
+                        match rx.recv_timeout(std::time::Duration::from_secs(60)) {
+                            Ok(result) => {
+                                sync_result = Some(result);
+                            }
+                            Err(_) => {
+                                sync_result =
+                                    Some(Err("Таймаут синхронизации (60 секунд)".to_string()));
+                            }
+                        }
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let save_button = ui.add(
+                            egui::Button::new("💾 Сохранить")
+                                .min_size(egui::vec2(0.0, 30.0))
+                                .fill(BLUE),
+                        );
+                        if save_button.clicked() {
+                            save_result = Some(save_settings(&self.git_settings));
+                        }
+                    });
                 });
                 if let Some(result) = check_result {
                     self.git_check_message = Some(match result {
-                        Ok(message) => (format!("Соединение доступно: {message}"), true),
+                        Ok(_) => ("Соединение установлено".to_string(), true),
                         Err(message) => (message, false),
                     });
+                }
+                if let Some(result) = sync_result {
+                    self.git_syncing = false;
+                    match result {
+                        Ok(state) => {
+                            self.git_sync_state = state;
+                        }
+                        Err(message) => {
+                            self.git_sync_state.status = SyncStatus::Error(message.clone());
+                        }
+                    }
                 }
                 if let Some(result) = save_result {
                     self.git_check_message = Some(match result {
@@ -1331,8 +1407,97 @@ impl App {
                     ui.add_space(8.0);
                     ui.colored_label(if *success { GREEN } else { RED_TEXT }, msg);
                 }
+                // Показываем статус синхронизации
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(8.0);
+                match &self.git_sync_state.status {
+                    SyncStatus::NotSynced => {
+                        ui.colored_label(MUTED, "Репозиторий не синхронизирован");
+                    }
+                    SyncStatus::Syncing => {
+                        ui.colored_label(GOLD, "Синхронизация...");
+                    }
+                    SyncStatus::Success => {
+                        ui.colored_label(GREEN, "✓ Синхронизировано");
+                        ui.horizontal(|ui| {
+                            ui.label(format!("Подсети: {}", self.git_sync_state.subnets.len()));
+                            ui.label(format!("Домены: {}", self.git_sync_state.domains.len()));
+                        });
+                        if let Some(timestamp) = self.git_sync_state.last_sync {
+                            let datetime = format_timestamp_local(timestamp);
+                            ui.label(format!("Последнее обновление: {datetime}"));
+                        }
+                    }
+                    SyncStatus::Error(msg) => {
+                        ui.colored_label(RED_TEXT, format!("Ошибка: {msg}"));
+                    }
+                }
+                ui.add_space(12.0);
             });
     }
+}
+
+/// Форматирует Unix timestamp в локальное время ДД.ММ.ГГГГ ЧЧ:ММ.
+fn format_timestamp_local(timestamp: u64) -> String {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    let datetime = SystemTime::UNIX_EPOCH + Duration::from_secs(timestamp);
+    let duration = datetime.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = duration.as_secs();
+
+    // Простое форматирование без внешних зависимостей
+    let days = secs / 86400;
+    let hours = (secs % 86400) / 3600;
+    let minutes = (secs % 3600) / 60;
+
+    // Приблизительное вычисление даты (упрощённо)
+    let mut year = 1970;
+    let mut remaining_days = days;
+    loop {
+        let days_in_year = if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) {
+            366
+        } else {
+            365
+        };
+        if remaining_days < days_in_year {
+            break;
+        }
+        remaining_days -= days_in_year;
+        year += 1;
+    }
+
+    let days_in_months = [
+        31,
+        if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) {
+            29
+        } else {
+            28
+        },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    let mut month = 1;
+    for &days_in_month in days_in_months.iter() {
+        if remaining_days < days_in_month {
+            break;
+        }
+        remaining_days -= days_in_month;
+        month += 1;
+    }
+    let day = remaining_days + 1;
+
+    format!(
+        "{:02}.{:02}.{} {:02}:{:02}",
+        day, month, year, hours, minutes
+    )
 }
 
 impl eframe::App for App {

@@ -7,6 +7,7 @@ edition = "2024"
 winresource = "0.1"
 
 [dependencies]
+anyhow = "1"
 eframe = "0.31"
 ferrisetw = "=1.2.0"
 image = "0.25"

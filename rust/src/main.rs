@@ -1,5 +1,6 @@
 mod correlation;
 mod flow_stats;
+mod git_repository;
 mod gui;
 mod ownership;
 mod tcp_diagnostics;

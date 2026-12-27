@@ -249,6 +249,23 @@ fn is_covered_by_existing(
     let mask = !0u32 << (32 - network_prefix);
     (u32::from(network) & mask) == (u32::from(ip) & mask)
 }
+
+/// Проверяет, входит ли IP в подсеть (CIDR notation).
+pub fn is_ip_in_subnet(ip: &str, subnet: &str) -> bool {
+    match parse_cidr(subnet) {
+        Some((network, prefix)) => match ip.parse::<Ipv4Addr>() {
+            Ok(ip_addr) => {
+                if prefix == 0 {
+                    return true;
+                }
+                let mask = !0u32 << (32 - prefix);
+                (u32::from(network) & mask) == (u32::from(ip_addr) & mask)
+            }
+            Err(_) => false,
+        },
+        None => false,
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
