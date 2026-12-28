@@ -531,8 +531,6 @@ fn run(
                 break;
             }
 
-            EvtClose(query_handle);
-
             for event_handle in events.iter().take(returned as usize) {
                 if *event_handle == 0 {
                     continue;
@@ -541,9 +539,11 @@ fn run(
                 // Read EventRecordID and skip events <= last_record_id.
                 let event_record_id = match read_event_record_id(*event_handle, record_id_context) {
                     Ok(id) => id,
-                    Err(_) => {
+                    Err(e) => {
                         EvtClose(*event_handle);
-                        continue;
+                        EvtClose(render_context);
+                        EvtClose(query_handle);
+                        return Err(e);
                     }
                 };
                 if event_record_id <= last_record_id {
@@ -674,6 +674,12 @@ fn run(
             }
 
             EvtClose(render_context);
+            EvtClose(query_handle);
+
+            // Pause after incomplete batch to avoid busy loop.
+            if returned < EVT_NEXT_BATCH {
+                std::thread::sleep(Duration::from_millis(POLL_TIMEOUT_MS as u64));
+            }
         }
 
         EvtClose(record_id_context);
