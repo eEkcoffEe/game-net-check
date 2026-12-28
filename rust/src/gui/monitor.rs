@@ -107,6 +107,9 @@ impl App {
                                 dropped_etw: result.dropped_etw,
                                 dropped_packets: result.dropped_packets,
                                 complete,
+                                dns_events: result.dns_target_events,
+                                dns_mapped: result.dns_records,
+                                dns_running: result.dns_error.is_none(),
                             };
                             view.prepare();
                             *slot = Some(Arc::new(view));

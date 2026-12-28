@@ -57,6 +57,9 @@ pub struct LiveMonitorSnapshot {
     pub dropped_etw: u64,
     pub dropped_packets: u64,
     pub complete: bool,
+    pub dns_events: u64,
+    pub dns_mapped: u64,
+    pub dns_running: bool,
 }
 
 /// Итог непрерывного мониторинга
@@ -379,6 +382,9 @@ pub fn run_live_monitor(
                     dropped_etw: dropped_etw.load(Ordering::Relaxed),
                     dropped_packets: dropped_packets.load(Ordering::Relaxed),
                     complete: snapshot.monitor.complete,
+                    dns_events: dns_target_events.load(Ordering::Relaxed),
+                    dns_mapped: dns_storage.len() as u64,
+                    dns_running: !dns_stream_failed,
                 });
             }
         }

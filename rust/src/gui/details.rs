@@ -28,9 +28,11 @@ impl App {
                             view.target_outbound_packets, view.target_inbound_packets
                         ));
                         ui.label(format!(
-                            "ETW: {} · Npcap: {} · Потери очередей: {} / {}",
+                            "ETW: {} · Npcap: {} · DNS: {} событий / {} доменов · Потери очередей: {} / {}",
                             view.etw_events,
                             view.total_packets,
+                            view.dns_events,
+                            view.dns_mapped,
                             view.dropped_etw,
                             view.dropped_packets
                         ));

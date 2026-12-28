@@ -124,6 +124,9 @@ struct SnapshotView {
     dropped_etw: u64,
     dropped_packets: u64,
     complete: bool,
+    dns_events: u64,
+    dns_mapped: u64,
+    dns_running: bool,
 }
 
 impl SnapshotView {
@@ -140,6 +143,9 @@ impl SnapshotView {
             dropped_etw: snapshot.dropped_etw,
             dropped_packets: snapshot.dropped_packets,
             complete: snapshot.complete,
+            dns_events: snapshot.dns_events,
+            dns_mapped: snapshot.dns_mapped,
+            dns_running: snapshot.dns_running,
         };
         view.prepare();
         view

@@ -218,7 +218,10 @@ pub(super) fn stats_cards(ui: &egui::Ui, window: egui::Rect, snapshot: Option<&S
     });
     let udp = count.saturating_sub(tcp);
     let candidates = snapshot.map_or(0, SnapshotView::candidate_count);
-    let width = (window.width() - 24.0 - 12.0) / 4.0;
+    let dns_events = snapshot.map_or(0, |view| view.dns_events as usize);
+    let dns_mapped = snapshot.map_or(0, |view| view.dns_mapped as usize);
+    let dns_running = snapshot.map_or(false, |view| view.dns_running);
+    let width = (window.width() - 24.0 - 16.0) / 6.0;
     for (i, (title, value, color)) in [
         ("Соединения", count, TEXT),
         ("TCP", tcp, TEXT),
@@ -228,12 +231,22 @@ pub(super) fn stats_cards(ui: &egui::Ui, window: egui::Rect, snapshot: Option<&S
             candidates,
             if candidates > 0 { RED_TEXT } else { TEXT },
         ),
+        (
+            "DNS события",
+            dns_events,
+            if dns_running { GREEN } else { MUTED },
+        ),
+        (
+            "DNS домены",
+            dns_mapped,
+            if dns_mapped > 0 { GREEN } else { MUTED },
+        ),
     ]
     .into_iter()
     .enumerate()
     {
         let rect = box_rect(
-            window.left() + 12.0 + i as f32 * (width + 4.0),
+            window.left() + 12.0 + i as f32 * (width + 3.0),
             window.top() + 194.0,
             width,
             70.0,
@@ -241,18 +254,18 @@ pub(super) fn stats_cards(ui: &egui::Ui, window: egui::Rect, snapshot: Option<&S
         draw_panel(ui, rect, PANEL, 7, false);
         paint_text(
             ui,
-            egui::pos2(rect.left() + 8.0, rect.top() + 17.0),
+            egui::pos2(rect.left() + 6.0, rect.top() + 17.0),
             egui::Align2::LEFT_CENTER,
             title,
-            regular(14.0),
+            regular(12.0),
             MUTED,
         );
         paint_text(
             ui,
-            egui::pos2(rect.left() + 8.0, rect.top() + 49.0),
+            egui::pos2(rect.left() + 6.0, rect.top() + 49.0),
             egui::Align2::LEFT_CENTER,
             value.to_string(),
-            bold(20.0),
+            bold(18.0),
             color,
         );
     }
@@ -304,9 +317,9 @@ impl App {
             regular(13.0),
             TEXT,
         );
-        let telemetry = snapshot.map_or_else(|| "ETW: —\nNpcap: —\nПотери: —".to_string(), |view| {
-            format!("ETW: {}\nNpcap: {}\nПотери очередей ETW / Npcap: {} / {}\n{}\nВнутренние потери драйверов не измеряются",
-                view.etw_events, view.total_packets, view.dropped_etw, view.dropped_packets,
+        let telemetry = snapshot.map_or_else(|| "ETW: —\nNpcap: —\nDNS: —\nПотери: —".to_string(), |view| {
+            format!("ETW: {}\nNpcap: {}\nDNS: {} событий, {} доменов\nПотери очередей ETW / Npcap: {} / {}\n{}\nВнутренние потери драйверов не измеряются",
+                view.etw_events, view.total_packets, view.dns_events, view.dns_mapped, view.dropped_etw, view.dropped_packets,
                 if view.complete { "Нет выявленных потерь" } else { "Данные неполны" })
         });
         let status_rect = box_rect(window.left() + 10.0, y - 16.0, 240.0, 32.0);
