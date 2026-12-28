@@ -1,5 +1,6 @@
 mod correlation;
 mod dns_eventlog;
+mod dns_mapping;
 mod dns_trace;
 mod flow_stats;
 mod git_command;
