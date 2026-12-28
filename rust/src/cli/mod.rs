@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 
-use crate::{capture, etw, gui, interfaces, live_capture, processes};
+use crate::{capture, dns_eventlog, dns_trace, etw, gui, interfaces, live_capture, processes};
 
 mod analysis;
 mod monitor;
@@ -225,6 +225,20 @@ pub(super) fn run() -> ExitCode {
             }
         },
 
+        [arg, exe, seconds] if arg == "--dns-monitor" => match seconds.parse::<u64>() {
+            Ok(duration) => match dns_trace::monitor_dns(exe, duration) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("DNS monitor error: {error}");
+                    ExitCode::FAILURE
+                }
+            },
+            Err(_) => {
+                eprintln!("Invalid duration: {seconds}");
+                ExitCode::FAILURE
+            }
+        },
+
         [arg, file] if arg == "--replay" => match run_replay(file) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -233,9 +247,23 @@ pub(super) fn run() -> ExitCode {
             }
         },
 
+        [arg, seconds] if arg == "--dns-log-probe" => match seconds.parse::<u64>() {
+            Ok(duration) => match dns_eventlog::probe(duration) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("DNS Event Log probe error: {error}");
+                    ExitCode::FAILURE
+                }
+            },
+            Err(_) => {
+                eprintln!("Invalid duration: {seconds}");
+                ExitCode::FAILURE
+            }
+        },
+
         _ => {
             eprintln!(
-                "Usage: game-net-check [--interfaces] [--processes] [--capture IPv4] [--etw [IPv4]] [--etw-callback IPv4] [--capture-batch IPv4] [--correlate IPv4 EXE] [--record IPv4 EXE SECONDS FILE] [--monitor IPv4 EXE SECONDS] [--replay FILE]"
+                "Usage: game-net-check [--interfaces] [--processes] [--capture IPv4] [--etw [IPv4]] [--etw-callback IPv4] [--capture-batch IPv4] [--correlate IPv4 EXE] [--record IPv4 EXE SECONDS FILE] [--monitor IPv4 EXE SECONDS] [--dns-monitor EXE SECONDS] [--replay FILE] [--dns-log-probe SECONDS]"
             );
             ExitCode::FAILURE
         }
