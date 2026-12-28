@@ -27,6 +27,7 @@ struct DnsTransaction {
 #[derive(Debug)]
 pub struct DnsTransactionTracker {
     transactions: HashMap<(FlowKey, u16), DnsTransaction>,
+    disabled: bool,
 }
 
 impl DnsTransactionTracker {
@@ -34,11 +35,17 @@ impl DnsTransactionTracker {
     pub fn new() -> Self {
         Self {
             transactions: HashMap::new(),
+            disabled: false,
         }
     }
 
     /// Обрабатывает DNS-пакет и возвращает сопоставленные DNS-маппинги
     pub fn observe(&mut self, packet: &PacketEvent, pid: Option<u32>) -> Vec<DnsMapping> {
+        // Требование: при disabled возвращаем пустой Vec
+        if self.disabled {
+            return Vec::new();
+        }
+
         let mut mappings = Vec::new();
 
         // Проверяем наличие DNS-данных в пакете
@@ -59,14 +66,6 @@ impl DnsTransactionTracker {
 
     /// Обрабатывает DNS-запрос
     fn handle_query(&mut self, packet: &PacketEvent, dns_msg: &DnsMessage, pid: Option<u32>) {
-        // Требование 1: Запоминаем только при подтверждённом ненулевом PID
-        let Some(pid) = pid else {
-            return;
-        };
-        if pid == 0 {
-            return;
-        }
-
         // Требование 1: Только DNS A-запросы
         if dns_msg.query_type != 1 {
             return;
@@ -74,24 +73,43 @@ impl DnsTransactionTracker {
 
         let key = (packet.flow_key, dns_msg.transaction_id);
 
-        // Требование 6: При конфликте запросов с одинаковыми FlowKey и transaction_id
-        // блокируем транзакцию до истечения срока ожидания
+        // Требование 2:.cleanup_expired ДО поиска существующей транзакции
+        self.cleanup_expired(packet.capture_time_us);
+
+        // Требование 3: Если транзакция уже заблокирована, не перезаписываем
+        if let Some(existing) = self.transactions.get(&key) {
+            if existing.blocked {
+                return;
+            }
+        }
+
+        // Требование 4: Проверяем конфликт существующей транзакции при неизвестном PID
+        let Some(pid) = pid else {
+            if let Some(existing) = self.transactions.get_mut(&key) {
+                existing.timestamp_us = packet.capture_time_us;
+                existing.blocked = true;
+            }
+            return;
+        };
+
+        if pid == 0 {
+            return;
+        }
+
+        // Требование: Проверяем конфликт существующей транзакции
         if let Some(existing) = self.transactions.get_mut(&key) {
             if existing.pid != pid
                 || existing.query_name.to_lowercase() != dns_msg.query_name.to_lowercase()
             {
-                // Требование 2: Повторный запрос не снимает блокировку
+                existing.timestamp_us = packet.capture_time_us;
                 existing.blocked = true;
                 return;
             }
         }
 
-        // Требование 3: Удаляем просроченные транзакции перед добавлением
-        self.cleanup_expired(packet.capture_time_us);
-
-        // Требование 7: Ограничиваем хранилище 4096 транзакциями
-        // При переполнении не вытесняем активные записи — отключаем сопоставление
+        // Требование 5: При переполнении устанавливаем disabled и clear
         if self.transactions.len() >= MAX_TRANSACTIONS {
+            self.disabled = true;
             self.transactions.clear();
             return;
         }
@@ -215,6 +233,7 @@ impl DnsTransactionTracker {
     /// Полная очистка хранилища
     pub fn clear(&mut self) {
         self.transactions.clear();
+        self.disabled = false;
     }
 }
 
@@ -460,5 +479,103 @@ mod tests {
             create_packet_event(Direction::Inbound, flow_key, 6000, Some(old_response));
         let mappings = tracker.observe(&old_packet, Some(1234));
         assert_eq!(mappings.len(), 0);
+    }
+
+    #[test]
+    fn test_conflict_repeat_response_empty() {
+        let mut tracker = DnsTransactionTracker::new();
+        let flow_key = create_flow_key(5353, 53);
+
+        // Конфликтующие запросы
+        let dns_query1 = create_dns_query("example.com", 0x1234);
+        let query_packet1 =
+            create_packet_event(Direction::Outbound, flow_key, 1000, Some(dns_query1));
+        tracker.observe(&query_packet1, Some(1234));
+
+        let dns_query2 = create_dns_query("different.com", 0x1234);
+        let query_packet2 =
+            create_packet_event(Direction::Outbound, flow_key, 1100, Some(dns_query2));
+        tracker.observe(&query_packet2, Some(5678));
+
+        // Повтор исходного запроса
+        tracker.observe(&query_packet1, Some(1234));
+
+        // Ответ — результат пустой
+        let dns_response =
+            create_dns_response("example.com", 0x1234, &[Ipv4Addr::new(93, 184, 216, 34)]);
+        let response_packet =
+            create_packet_event(Direction::Inbound, flow_key, 2000, Some(dns_response));
+        let mappings = tracker.observe(&response_packet, Some(1234));
+        assert_eq!(mappings.len(), 0);
+    }
+
+    #[test]
+    fn test_unknown_pid_query_conflict_empty() {
+        let mut tracker = DnsTransactionTracker::new();
+        let flow_key = create_flow_key(5353, 53);
+
+        // Существующая транзакция
+        let dns_query = create_dns_query("example.com", 0x1234);
+        let query_packet =
+            create_packet_event(Direction::Outbound, flow_key, 1000, Some(dns_query));
+        tracker.observe(&query_packet, Some(1234));
+
+        // Запрос с неизвестным PID и существующим ключом
+        let dns_query_conflict = create_dns_query("different.com", 0x1234);
+        let query_packet_conflict = create_packet_event(
+            Direction::Outbound,
+            flow_key,
+            1100,
+            Some(dns_query_conflict),
+        );
+        tracker.observe(&query_packet_conflict, None);
+
+        // Ответ — результат пустой
+        let dns_response =
+            create_dns_response("example.com", 0x1234, &[Ipv4Addr::new(93, 184, 216, 34)]);
+        let response_packet =
+            create_packet_event(Direction::Inbound, flow_key, 2000, Some(dns_response));
+        let mappings = tracker.observe(&response_packet, Some(1234));
+        assert_eq!(mappings.len(), 0);
+    }
+
+    #[test]
+    fn test_overflow_disabled_until_clear() {
+        let mut tracker = DnsTransactionTracker::new();
+        let flow_key = create_flow_key(5353, 53);
+
+        // Заполняем до переполнения
+        for i in 0..4096 {
+            let dns_query = create_dns_query(&format!("domain{}.com", i), i as u16);
+            let query_packet =
+                create_packet_event(Direction::Outbound, flow_key, i as u64, Some(dns_query));
+            tracker.observe(&query_packet, Some(1234));
+        }
+
+        // Новый запрос — вызов переполнения
+        let dns_query = create_dns_query("new.com", 9999);
+        let query_packet =
+            create_packet_event(Direction::Outbound, flow_key, 5000, Some(dns_query));
+        tracker.observe(&query_packet, Some(1234));
+
+        // Ответ до clear() — результат пустой (disabled)
+        let dns_response = create_dns_response("domain0.com", 0, &[Ipv4Addr::new(1, 1, 1, 1)]);
+        let old_packet =
+            create_packet_event(Direction::Inbound, flow_key, 6000, Some(dns_response));
+        let mappings = tracker.observe(&old_packet, Some(1234));
+        assert_eq!(mappings.len(), 0);
+
+        // После clear() снова работает
+        tracker.clear();
+        let new_query = create_dns_query("test.com", 1111);
+        let new_query_packet =
+            create_packet_event(Direction::Outbound, flow_key, 7000, Some(new_query));
+        tracker.observe(&new_query_packet, Some(9999));
+
+        let new_response = create_dns_response("test.com", 1111, &[Ipv4Addr::new(2, 2, 2, 2)]);
+        let new_response_packet =
+            create_packet_event(Direction::Inbound, flow_key, 8000, Some(new_response));
+        let mappings = tracker.observe(&new_response_packet, Some(9999));
+        assert_eq!(mappings.len(), 1);
     }
 }
