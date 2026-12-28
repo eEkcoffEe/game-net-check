@@ -129,6 +129,10 @@ pub(super) fn run_monitor(
         result.dropped_dns,
         result.dns_error.as_deref().unwrap_or("-"),
     );
+    println!(
+        "DNS Event Log: received={} parsed={} parse_errors={}",
+        result.dns_counts.received, result.dns_counts.parsed, result.dns_counts.parse_errors
+    );
     println!("system-level losses: unknown (ETW/Npcap internal buffers are not measured)");
 
     if let Some(stats) = &result.capture_stats {

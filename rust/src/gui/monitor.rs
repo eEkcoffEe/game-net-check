@@ -94,10 +94,7 @@ impl App {
                                 .as_ref()
                                 .map(|view| view.target_pids.clone())
                                 .unwrap_or_default();
-                            let domain_map = slot
-                                .as_ref()
-                                .map(|view| view.domain_map.clone())
-                                .unwrap_or_default();
+                            let domain_map = result.domain_map;
                             let monitor = result.snapshot.monitor;
                             let mut view = SnapshotView {
                                 flows: monitor.flows,
@@ -113,8 +110,12 @@ impl App {
                                 dropped_packets: result.dropped_packets,
                                 complete,
                                 dns_events: result.dns_target_events,
-                                dns_mapped: result.dns_records,
-                                dns_running: result.dns_error.is_none(),
+                                dns_mapped: 0,
+                                dns_records: result.dns_records,
+                                dns_running: false,
+                                dns_counts: result.dns_counts,
+                                dropped_dns: result.dropped_dns,
+                                dns_error: result.dns_error,
                             };
                             view.prepare();
                             *slot = Some(Arc::new(view));

@@ -129,7 +129,11 @@ struct SnapshotView {
     complete: bool,
     dns_events: u64,
     dns_mapped: u64,
+    dns_records: u64,
     dns_running: bool,
+    dns_counts: crate::dns_eventlog::DnsCounts,
+    dropped_dns: u64,
+    dns_error: Option<String>,
 }
 
 impl SnapshotView {
@@ -149,7 +153,11 @@ impl SnapshotView {
             complete: snapshot.complete,
             dns_events: snapshot.dns_events,
             dns_mapped: snapshot.dns_mapped,
+            dns_records: snapshot.dns_records,
             dns_running: snapshot.dns_running,
+            dns_counts: snapshot.dns_counts,
+            dropped_dns: snapshot.dropped_dns,
+            dns_error: snapshot.dns_error.clone(),
         };
         view.prepare();
         view
@@ -164,10 +172,12 @@ impl SnapshotView {
         self.dns_mapped = self
             .flows
             .iter()
-            .filter_map(|flow| match self.domain_map.get(&(flow.pid, flow.flow_key)) {
-                Some(LookupResult::Unique(domain)) => Some(domain.as_str()),
-                _ => None,
-            })
+            .filter_map(
+                |flow| match self.domain_map.get(&(flow.pid, flow.flow_key)) {
+                    Some(LookupResult::Unique(domain)) => Some(domain.as_str()),
+                    _ => None,
+                },
+            )
             .collect::<std::collections::HashSet<_>>()
             .len() as u64;
         if !self.complete {

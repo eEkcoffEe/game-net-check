@@ -264,11 +264,15 @@ fn dns_state(
     snapshot: Option<&SnapshotView>,
     running: bool,
 ) -> (&'static str, egui::Color32, egui::Color32) {
-    if !running {
+    if snapshot.is_some_and(|view| view.dns_error.is_some() || view.dropped_dns > 0) {
+        ("DNS недоступен", RED_TEXT, RED_BG)
+    } else if !running {
         ("DNS остановлен", MUTED, PANEL)
     } else if snapshot.is_some_and(|view| !view.dns_running) {
         ("DNS недоступен", RED_TEXT, RED_BG)
-    } else if snapshot.is_some_and(|view| view.dns_events > 0) {
+    } else if snapshot.is_some_and(|view| view.dns_counts.parse_errors > 0) {
+        ("DNS: ошибки", GOLD, GOLD_BG)
+    } else if snapshot.is_some_and(|view| view.dns_counts.parsed > 0) {
         ("DNS: есть данные", GREEN, GREEN_BG)
     } else {
         ("DNS ожидание", GOLD, GOLD_BG)
@@ -314,7 +318,7 @@ pub(super) fn dns_status_bar(
     ui.painter().rect_stroke(
         rect,
         egui::CornerRadius::same(6),
-        egui::Stroke::new(1.0, border),
+        egui::Stroke::new(1.0_f32, border),
         egui::StrokeKind::Inside,
     );
     let center_y = rect.center().y;
@@ -328,16 +332,18 @@ pub(super) fn dns_status_bar(
         bold(12.0),
         color,
     );
-    // The current LiveMonitorSnapshot has target events and matched domains,
-    // but no counters for all received events or DNS queue drops.
-    // Show an em dash rather than a fictitious zero.
+    let received = snapshot.map_or_else(
+        || "—".to_owned(),
+        |view| view.dns_counts.received.to_string(),
+    );
+    let dropped = snapshot.map_or_else(|| "—".to_owned(), |view| view.dropped_dns.to_string());
     let target = snapshot.map_or_else(|| "—".to_owned(), |view| view.dns_events.to_string());
     let domains = snapshot.map_or_else(|| "—".to_owned(), |view| view.dns_mapped.to_string());
     let fields = [
-        (0.25, 0.44, "Получено", "—".to_owned()),
+        (0.25, 0.44, "Получено", received),
         (0.44, 0.65, "Целевые", target),
         (0.65, 0.83, "Домены", domains),
-        (0.83, 1.00, "Потери", "—".to_owned()),
+        (0.83, 1.00, "Потери", dropped),
     ];
     for (start, end, label, value) in fields {
         let cell = box_rect(
@@ -354,10 +360,23 @@ pub(super) fn dns_status_bar(
             if value == "—" { MUTED } else { TEXT },
         );
     }
+    let tooltip = if let Some(view) = snapshot {
+        format!(
+            "DNS Client Operational (3008 / 3018 / 3020)\nПолучено: {}\nРазобрано: {}\nОшибки разбора: {}\nЦелевые события: {}\nПринято привязок IPv4: {}\nУникальные домены: {}\nПотери очереди DNS: {}\nОшибка коллектора: {}",
+            view.dns_counts.received,
+            view.dns_counts.parsed,
+            view.dns_counts.parse_errors,
+            view.dns_events,
+            view.dns_records,
+            view.dns_mapped,
+            view.dropped_dns,
+            view.dns_error.as_deref().unwrap_or("—"),
+        )
+    } else {
+        "Ожидание статистики DNS".to_owned()
+    };
     ui.interact(rect, ui.id().with("dns_summary"), egui::Sense::hover())
-        .on_hover_text(
-            "Целевые — DNS-наблюдения выбранного процесса. Домены — уникальные имена, сопоставленные с отображаемыми соединениями. Общее число DNS-событий и потери DNS пока не передаются в GUI.",
-        );
+        .on_hover_text(tooltip);
 }
 
 impl App {

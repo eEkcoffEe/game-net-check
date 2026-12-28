@@ -1,24 +1,22 @@
-use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::processes::get_processes;
 use crate::target_pids::TargetPidTracker;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, FALSE, TRUE, WAIT_FAILED,
-    WAIT_TIMEOUT,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, ERROR_TIMEOUT, FALSE, TRUE,
 };
 use windows_sys::Win32::System::EventLog::{
     EVT_HANDLE, EVT_VARIANT, EVT_VARIANT_TYPE_MASK, EvtClose, EvtCreateRenderContext, EvtNext,
-    EvtRender, EvtRenderContextValues, EvtRenderEventValues, EvtSubscribe,
-    EvtSubscribeToFutureEvents, EvtVarTypeByte, EvtVarTypeFileTime, EvtVarTypeHexInt32,
-    EvtVarTypeInt16, EvtVarTypeInt32, EvtVarTypeInt64, EvtVarTypeNull, EvtVarTypeString,
-    EvtVarTypeUInt16, EvtVarTypeUInt32, EvtVarTypeUInt64,
+    EvtQuery, EvtQueryChannelPath, EvtQueryForwardDirection, EvtQueryReverseDirection, EvtRender,
+    EvtRenderContextValues, EvtRenderEventValues, EvtVarTypeByte, EvtVarTypeFileTime,
+    EvtVarTypeHexInt32, EvtVarTypeInt16, EvtVarTypeInt32, EvtVarTypeInt64, EvtVarTypeNull,
+    EvtVarTypeString, EvtVarTypeUInt16, EvtVarTypeUInt32, EvtVarTypeUInt64,
 };
-use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 
 const DNS_LOG_CHANNEL: &str = "Microsoft-Windows-DNS-Client/Operational";
-const DNS_QUERY: &str = "*[System[(EventID=3018 or EventID=3020)]]";
+const DNS_QUERY: &str = "*[System[(EventID=3008 or EventID=3018 or EventID=3020)]]";
 const EVT_NEXT_BATCH: u32 = 16;
 const POLL_TIMEOUT_MS: u32 = 500;
 const FILETIME_1601_TO_UNIX_NANOS: i128 = 11_644_473_600_000_000_000;
@@ -34,8 +32,34 @@ const XPATHS: &[&str] = &[
     "Event/EventData/Data[@Name='Status']",
     "Event/EventData/Data[@Name='QueryStatus']",
     "Event/EventData/Data[@Name='QueryResults']",
+    "Event/System/Execution/@ProcessID",
 ];
-const XPATH_COUNT: u32 = 9;
+const XPATH_COUNT: u32 = XPATHS.len() as u32;
+
+/// Счётчики относятся только к выбранным событиям DNS Client Operational.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DnsCounts {
+    pub received: u64,
+    pub parsed: u64,
+    pub parse_errors: u64,
+}
+
+#[derive(Default)]
+pub struct DnsCollectorStats {
+    received: AtomicU64,
+    parsed: AtomicU64,
+    parse_errors: AtomicU64,
+}
+
+impl DnsCollectorStats {
+    pub fn counts(&self) -> DnsCounts {
+        DnsCounts {
+            received: self.received.load(Ordering::Relaxed),
+            parsed: self.parsed.load(Ordering::Relaxed),
+            parse_errors: self.parse_errors.load(Ordering::Relaxed),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct EventLogError(String);
@@ -81,12 +105,39 @@ fn extract_ipv4_from_results(results: &str) -> Vec<Ipv4Addr> {
     addresses
 }
 
-/// IPv4-адреса при успешном статусе и прямом запросе.
+/// Для A используем IPv4, для AAAA — только явно IPv4-mapped IPv6.
+/// IPv6, PTR, CNAME и другие типы не превращаем в IPv4.
 fn ipv4_for_query_type(query_type: u32, query_results: &str) -> Vec<Ipv4Addr> {
-    if query_type == 1 {
-        extract_ipv4_from_results(query_results)
-    } else {
-        Vec::new()
+    match query_type {
+        1 => extract_ipv4_from_results(query_results),
+        28 => {
+            let mut addresses = Vec::new();
+            for part in query_results.split([',', ';']) {
+                if let Ok(ip) = part.trim().parse::<Ipv6Addr>()
+                    && let Some(ipv4) = ip.to_ipv4_mapped()
+                    && !addresses.contains(&ipv4)
+                {
+                    addresses.push(ipv4);
+                }
+            }
+            addresses
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// 3008 — завершение запроса в контексте вызывающего процесса.
+/// Для событий службы 3018/3020 обязателен явный ClientPID:
+/// Execution.ProcessID у них относится к службе, не к клиенту.
+fn observation_pid(
+    event_id: u32,
+    client_pid: Option<u32>,
+    execution_pid: Option<u32>,
+) -> Option<u32> {
+    match client_pid {
+        Some(pid) => (pid != 0).then_some(pid),
+        None if event_id == 3008 => execution_pid.filter(|pid| *pid != 0),
+        None => None,
     }
 }
 
@@ -228,7 +279,11 @@ fn build_observation(values: &[EVT_VARIANT]) -> Option<DnsObservation> {
     let timestamp = format_filetime_opt(filetime_raw)?;
     let timestamp_us = filetime_to_unix_us(filetime_raw)?;
     // Индекс 3: Event/EventData/Data[@Name='ClientPID']
-    let client_pid = values.get(3).and_then(variant_u32);
+    let client_pid = observation_pid(
+        event_id,
+        values.get(3).and_then(variant_u32),
+        values.get(9).and_then(variant_u32),
+    );
     // Индекс 4: Event/EventData/Data[@Name='QueryName']
     let query_name = variant_string(values.get(4)?)?;
     // Индекс 5: Event/EventData/Data[@Name='QueryType']
@@ -311,6 +366,7 @@ fn run(
     target_exe: Option<&str>,
     stop: &AtomicBool,
     mut on_observation: Option<&mut dyn FnMut(DnsObservation)>,
+    stats: &DnsCollectorStats,
 ) -> Result<(), EventLogError> {
     let background_mode = on_observation.is_some();
     if !background_mode && duration_secs == 0 {
@@ -319,7 +375,6 @@ fn run(
         ));
     }
 
-    // Early return before creating any Windows handles.
     if stop.load(Ordering::Relaxed) {
         return Ok(());
     }
@@ -328,72 +383,45 @@ fn run(
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    let query_wide: Vec<u16> = DNS_QUERY.encode_utf16().chain(std::iter::once(0)).collect();
 
-    // Подготавливаем XPath-строки в UTF-16 для EvtCreateRenderContext.
+    let record_id_xpath: Vec<u16> = "Event/System/EventRecordID"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
     let xpath_wide: Vec<Vec<u16>> = XPATHS
         .iter()
         .map(|s| s.encode_utf16().chain(std::iter::once(0)).collect())
         .collect();
     let xpath_ptrs: Vec<*const u16> = xpath_wide.iter().map(|v| v.as_ptr()).collect();
 
-    let mut evtnext_error: Option<EventLogError> = None;
+    let mut collector_error: Option<EventLogError> = None;
 
     unsafe {
-        // Create a manual-reset event for synchronous subscription mode.
-        let signal_event = CreateEventW(
-            std::ptr::null(), // lpEventAttributes: default security
-            1,                // bManualReset: manual reset (not auto)
-            0,                // bInitialState: not signaled initially
-            std::ptr::null(), // lpName: unnamed (anonymous)
-        );
-
-        if signal_event.is_null() {
+        let record_id_ptrs: [*const u16; 1] = [record_id_xpath.as_ptr()];
+        let record_id_context: EVT_HANDLE =
+            EvtCreateRenderContext(1, record_id_ptrs.as_ptr(), EvtRenderContextValues);
+        if record_id_context == 0 {
             return Err(EventLogError(format!(
-                "CreateEventW failed (error {})",
+                "EvtCreateRenderContext (record id) failed (error {})",
                 windows_sys::Win32::Foundation::GetLastError()
             )));
         }
 
-        // Render context с явными XPath-выражениями (EvtRenderContextValues).
-        let render_context: EVT_HANDLE =
-            EvtCreateRenderContext(XPATH_COUNT, xpath_ptrs.as_ptr(), EvtRenderContextValues);
-        if render_context == 0 {
-            CloseHandle(signal_event);
-            return Err(EventLogError(format!(
-                "EvtCreateRenderContext failed (error {})",
-                windows_sys::Win32::Foundation::GetLastError()
-            )));
-        }
+        let mut last_record_id =
+            match fetch_latest_record_id(channel_wide.as_ptr(), record_id_context) {
+                Ok(id) => id,
+                Err(e) => {
+                    EvtClose(record_id_context);
+                    return Err(e);
+                }
+            };
 
-        // Subscribe to future events on the DNS Client Operational log.
-        // Synchronous mode: callback is NULL, events are pulled via EvtNext.
-        let subscription: EVT_HANDLE = EvtSubscribe(
-            0,                          // session: NULL
-            signal_event,               // signalevent: signal when events available
-            channel_wide.as_ptr(),      // channelpath
-            query_wide.as_ptr(),        // query: filter EventID 3018/3020
-            0,                          // bookmark: NULL
-            std::ptr::null(),           // context: NULL
-            None,                       // callback: NULL = synchronous
-            EvtSubscribeToFutureEvents, // flags: only new events
-        );
-
-        if subscription == 0 {
-            EvtClose(render_context);
-            CloseHandle(signal_event);
-            return Err(EventLogError(format!(
-                "EvtSubscribe failed (error {})",
-                windows_sys::Win32::Foundation::GetLastError()
-            )));
-        }
-
-        if background_mode {
-            // No startup banner in background mode.
-        } else {
-            println!("DNS Event Log probe started");
+        if !background_mode {
+            println!("DNS Event Log probe started (EvtQuery)");
             println!("Channel: {}", DNS_LOG_CHANNEL);
             println!("Query: {}", DNS_QUERY);
+            println!("Last record ID: {}", last_record_id);
             println!("Duration: {} seconds", duration_secs);
             println!();
         }
@@ -405,8 +433,6 @@ fn run(
         } else {
             Duration::from_secs(duration_secs)
         };
-        let mut total_events: u64 = 0;
-        let mut parsed_events: u64 = 0;
         let mut parse_errors: u64 = 0;
         let mut printed_details: usize = 0;
         let max_print = if target_exe.is_some() { 30 } else { 10 };
@@ -417,6 +443,11 @@ fn run(
         } else {
             target_exe.map(TargetPidTracker::new)
         };
+        if let Some(ref mut tracker) = tracker {
+            if let Ok(processes) = get_processes() {
+                tracker.update(&processes);
+            }
+        }
         let mut last_process_update = Instant::now();
 
         loop {
@@ -443,52 +474,84 @@ fn run(
                 last_process_update = Instant::now();
             }
 
-            // Wait for signal_event before calling EvtNext (pull-mode subscription).
-            let wait_result = WaitForSingleObject(signal_event, POLL_TIMEOUT_MS);
-            if wait_result == WAIT_TIMEOUT {
-                // No events within timeout; continue the loop.
-                continue;
+            // EvtQuery forward, dynamic query with EventRecordID > last_record_id.
+            let query_str = format!(
+                "*[System[(EventID=3008 or EventID=3018 or EventID=3020) and EventRecordID > {}]]",
+                last_record_id
+            );
+            let query_wide: Vec<u16> = query_str.encode_utf16().chain(std::iter::once(0)).collect();
+            let query_handle: EVT_HANDLE = EvtQuery(
+                0,
+                channel_wide.as_ptr(),
+                query_wide.as_ptr(),
+                EvtQueryChannelPath | EvtQueryForwardDirection,
+            );
+            if query_handle == 0 {
+                let err = windows_sys::Win32::Foundation::GetLastError();
+                if err == ERROR_NO_MORE_ITEMS {
+                    std::thread::sleep(Duration::from_millis(POLL_TIMEOUT_MS as u64));
+                    continue;
+                }
+                collector_error = Some(EventLogError(format!("EvtQuery failed (error {})", err)));
+                break;
             }
-            if wait_result == WAIT_FAILED {
-                evtnext_error = Some(EventLogError(format!(
-                    "WaitForSingleObject failed (error {})",
+
+            let render_context: EVT_HANDLE =
+                EvtCreateRenderContext(XPATH_COUNT, xpath_ptrs.as_ptr(), EvtRenderContextValues);
+            if render_context == 0 {
+                EvtClose(query_handle);
+                collector_error = Some(EventLogError(format!(
+                    "EvtCreateRenderContext failed (error {})",
                     windows_sys::Win32::Foundation::GetLastError()
                 )));
                 break;
             }
 
-            // WAIT_OBJECT_0: signal_event is signaled, events are available.
-            // Collect a batch of event handles via EvtNext.
             let mut events: [isize; EVT_NEXT_BATCH as usize] = [0; EVT_NEXT_BATCH as usize];
             let mut returned: u32 = 0;
 
             let ok = EvtNext(
-                subscription,
+                query_handle,
                 EVT_NEXT_BATCH,
                 events.as_mut_ptr(),
-                0, // timeout: 0 because we already waited for the signal
-                0, // flags
+                0,
+                0,
                 &mut returned,
             );
 
             if ok == FALSE {
                 let err = windows_sys::Win32::Foundation::GetLastError();
-                if err == ERROR_NO_MORE_ITEMS {
-                    // No more events; reset signal and wait again.
-                    ResetEvent(signal_event);
+                EvtClose(query_handle);
+                EvtClose(render_context);
+                if err == ERROR_NO_MORE_ITEMS || err == ERROR_TIMEOUT {
+                    std::thread::sleep(Duration::from_millis(POLL_TIMEOUT_MS as u64));
                     continue;
                 }
-                // Any other error: record it, break, then release handles below.
-                evtnext_error = Some(EventLogError(format!("EvtNext failed (error {})", err)));
+                collector_error = Some(EventLogError(format!("EvtNext failed (error {})", err)));
                 break;
             }
+
+            EvtClose(query_handle);
 
             for event_handle in events.iter().take(returned as usize) {
                 if *event_handle == 0 {
                     continue;
                 }
 
-                total_events += 1;
+                // Read EventRecordID and skip events <= last_record_id.
+                let event_record_id = match read_event_record_id(*event_handle, record_id_context) {
+                    Ok(id) => id,
+                    Err(_) => {
+                        EvtClose(*event_handle);
+                        continue;
+                    }
+                };
+                if event_record_id <= last_record_id {
+                    EvtClose(*event_handle);
+                    continue;
+                }
+                last_record_id = event_record_id;
+                stats.received.fetch_add(1, Ordering::Relaxed);
 
                 // Двухэтапный EvtRender: сначала получаем необходимый размер,
                 // затем выделяем буфер с правильным выравниванием и рендерим.
@@ -512,6 +575,7 @@ fn run(
                     || buffer_size == 0
                 {
                     parse_errors += 1;
+                    stats.parse_errors.fetch_add(1, Ordering::Relaxed);
                     if !background_mode && parse_errors <= 3 {
                         eprintln!(
                             "EvtRender size query failed (error {})",
@@ -542,25 +606,21 @@ fn run(
                 if render_ok == TRUE
                     && property_count == XPATH_COUNT
                     && property_count as usize <= buffer.len()
+                    && buffer_size as usize <= aligned_size
                     && (property_count as usize * std::mem::size_of::<EVT_VARIANT>())
                         <= buffer_size as usize
                 {
                     let rendered: &[EVT_VARIANT] = &buffer[..property_count as usize];
                     match build_observation(rendered) {
                         Some(observation) => {
-                            parsed_events += 1;
+                            stats.parsed.fetch_add(1, Ordering::Relaxed);
 
-                            // В фоновом режиме передаём observation в callback
-                            // при ClientPID, status == 0, query_type == 1, непустом ipv4_addresses
+                            // Передаём также неуспешные запросы и ответы без IPv4:
+                            // они нужны для честного счётчика целевых событий.
+                            // Сопоставление доменов отдельно проверяет статус и адреса.
                             if background_mode {
-                                let should_call = observation.client_pid.is_some()
-                                    && observation.status == Some(0)
-                                    && observation.query_type == 1
-                                    && !observation.ipv4_addresses.is_empty();
-                                if should_call {
-                                    if let Some(ref mut cb) = on_observation {
-                                        cb(observation);
-                                    }
+                                if let Some(ref mut cb) = on_observation {
+                                    cb(observation);
                                 }
                             } else {
                                 // Фильтрация по target_exe
@@ -592,6 +652,7 @@ fn run(
                         }
                         None => {
                             parse_errors += 1;
+                            stats.parse_errors.fetch_add(1, Ordering::Relaxed);
                             if !background_mode && parse_errors <= 3 {
                                 eprintln!("DNS event parse error: missing fields");
                             }
@@ -599,6 +660,7 @@ fn run(
                     }
                 } else {
                     parse_errors += 1;
+                    stats.parse_errors.fetch_add(1, Ordering::Relaxed);
                     if !background_mode && parse_errors <= 3 {
                         eprintln!(
                             "EvtRender failed (error {})",
@@ -610,18 +672,17 @@ fn run(
                 // Close the event handle
                 EvtClose(*event_handle);
             }
+
+            EvtClose(render_context);
         }
 
-        // Close the subscription and render context handles
-        EvtClose(subscription);
-        EvtClose(render_context);
-        // Close the signal event handle
-        CloseHandle(signal_event);
+        EvtClose(record_id_context);
 
         if !background_mode {
             println!("=== DNS Event Log Probe Results ===");
-            println!("Total events received: {}", total_events);
-            println!("Successfully parsed events: {}", parsed_events);
+            let counts = stats.counts();
+            println!("Total events received: {}", counts.received);
+            println!("Successfully parsed events: {}", counts.parsed);
             println!("Parse errors: {}", parse_errors);
             println!("Detailed events printed: {}", printed_details);
             if target_exe.is_some() {
@@ -631,22 +692,144 @@ fn run(
         }
     }
 
-    match evtnext_error {
+    match collector_error {
         Some(e) => Err(e),
         None => Ok(()),
+    }
+}
+
+/// Read EventRecordID from event via EvtRender.
+unsafe fn read_event_record_id(
+    event: EVT_HANDLE,
+    context: EVT_HANDLE,
+) -> Result<u64, EventLogError> {
+    let mut buffer_size: u32 = 0;
+    let mut property_count: u32 = 0;
+
+    unsafe {
+        let result = EvtRender(
+            context,
+            event,
+            EvtRenderEventValues,
+            0,
+            std::ptr::null_mut(),
+            &mut buffer_size,
+            &mut property_count,
+        );
+
+        if result != FALSE
+            || windows_sys::Win32::Foundation::GetLastError() != ERROR_INSUFFICIENT_BUFFER
+            || buffer_size == 0
+        {
+            return Err(EventLogError(format!(
+                "EvtRender size query for record id failed (error {})",
+                windows_sys::Win32::Foundation::GetLastError()
+            )));
+        }
+    }
+
+    let alignment = std::mem::align_of::<EVT_VARIANT>();
+    let element_size = std::mem::size_of::<EVT_VARIANT>();
+    let aligned_size = (buffer_size as usize + alignment - 1) & !(alignment - 1);
+    let element_count = aligned_size.div_ceil(element_size);
+    let mut buffer: Vec<EVT_VARIANT> = vec![EVT_VARIANT::default(); element_count];
+
+    unsafe {
+        let render_ok = EvtRender(
+            context,
+            event,
+            EvtRenderEventValues,
+            aligned_size as u32,
+            buffer.as_mut_ptr() as *mut std::ffi::c_void,
+            &mut buffer_size,
+            &mut property_count,
+        );
+
+        if render_ok != TRUE || property_count < 1 || buffer.is_empty() {
+            return Err(EventLogError(format!(
+                "EvtRender record id failed (error {})",
+                windows_sys::Win32::Foundation::GetLastError()
+            )));
+        }
+    }
+
+    variant_u64(&buffer[0]).ok_or_else(|| EventLogError("Invalid record id type".into()))
+}
+
+/// Fetch last EventRecordID via EvtQueryReverseDirection.
+unsafe fn fetch_latest_record_id(
+    channel_wide: *const u16,
+    context: EVT_HANDLE,
+) -> Result<u64, EventLogError> {
+    let query_str: Vec<u16> = DNS_QUERY.encode_utf16().chain(std::iter::once(0)).collect();
+
+    unsafe {
+        let query: EVT_HANDLE = EvtQuery(
+            0,
+            channel_wide,
+            query_str.as_ptr(),
+            EvtQueryChannelPath | EvtQueryReverseDirection,
+        );
+
+        if query == 0 {
+            let err = windows_sys::Win32::Foundation::GetLastError();
+            return Err(EventLogError(format!(
+                "EvtQuery (reverse) failed (error {})",
+                err
+            )));
+        }
+
+        let mut events: [isize; 1] = [0; 1];
+        let mut returned: u32 = 0;
+        let ok = EvtNext(query, 1, events.as_mut_ptr(), 0, 0, &mut returned);
+
+        if ok == FALSE {
+            let err = windows_sys::Win32::Foundation::GetLastError();
+            EvtClose(query);
+            if err == ERROR_NO_MORE_ITEMS {
+                return Ok(0);
+            }
+            return Err(EventLogError(format!(
+                "EvtNext (reverse) failed (error {})",
+                err
+            )));
+        }
+
+        if returned < 1 || events[0] == 0 {
+            EvtClose(query);
+            return Ok(0);
+        }
+
+        let event = events[0];
+        let result = read_event_record_id(event, context);
+        EvtClose(event);
+        EvtClose(query);
+        result
     }
 }
 
 /// Obertka for probe mode - outputs all events
 pub fn probe(duration_secs: u64) -> Result<(), EventLogError> {
     let stop = AtomicBool::new(false);
-    run(duration_secs, None, &stop, None)
+    run(
+        duration_secs,
+        None,
+        &stop,
+        None,
+        &DnsCollectorStats::default(),
+    )
 }
 
 /// Obertka for monitor mode - filters by target_exe
 pub fn monitor(exe: &str, duration_secs: u64) -> Result<(), EventLogError> {
     let stop = AtomicBool::new(false);
-    run(duration_secs, Some(exe), &stop, None)
+    run(
+        duration_secs,
+        Some(exe),
+        &stop,
+        None,
+        &DnsCollectorStats::default(),
+    )
 }
 
 /// Фоновый режим работы DNS-коллектора.
@@ -654,8 +837,9 @@ pub fn monitor(exe: &str, duration_secs: u64) -> Result<(), EventLogError> {
 pub fn collect_stoppable(
     stop: &AtomicBool,
     on_observation: &mut dyn FnMut(DnsObservation),
+    stats: &DnsCollectorStats,
 ) -> Result<(), EventLogError> {
-    run(0, None, stop, Some(on_observation))
+    run(0, None, stop, Some(on_observation), stats)
 }
 
 #[cfg(test)]
@@ -727,6 +911,38 @@ mod tests {
     }
 
     #[test]
+    fn test_aaaa_ipv4_mapped_fakeip() {
+        assert_eq!(
+            ipv4_for_query_type(28, "::ffff:198.18.15.95; 2001:db8::1; ::ffff:198.18.15.95;"),
+            vec![Ipv4Addr::new(198, 18, 15, 95)]
+        );
+    }
+
+    #[test]
+    fn test_aaaa_does_not_invent_ipv4() {
+        assert!(ipv4_for_query_type(28, "2001:db8::1; ::198.18.0.1; 198.18.0.2").is_empty());
+    }
+
+    #[test]
+    fn test_event_3008_execution_pid_fallback() {
+        assert_eq!(observation_pid(3008, None, Some(12372)), Some(12372));
+        assert_eq!(observation_pid(3008, Some(4440), Some(2420)), Some(4440));
+        assert_eq!(observation_pid(3008, Some(0), Some(2420)), None);
+        assert_eq!(observation_pid(3008, None, Some(0)), None);
+    }
+
+    #[test]
+    fn test_service_event_never_uses_execution_pid() {
+        for event_id in [3018, 3020] {
+            assert_eq!(observation_pid(event_id, None, Some(2420)), None);
+            assert_eq!(
+                observation_pid(event_id, Some(12372), Some(2420)),
+                Some(12372)
+            );
+        }
+    }
+
+    #[test]
     fn test_format_filetime_epoch() {
         assert_eq!(format_filetime(0), "1601-01-01 00:00:00.000 UTC");
     }
@@ -758,6 +974,6 @@ mod tests {
             panic!("Should not be called");
         };
         // Immediate stop should return Ok() without calling callback
-        assert!(collect_stoppable(&stop, &mut callback).is_ok());
+        assert!(collect_stoppable(&stop, &mut callback, &DnsCollectorStats::default()).is_ok());
     }
 }

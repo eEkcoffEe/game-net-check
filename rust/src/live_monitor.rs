@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::capture::{CaptureStats, capture_stoppable};
 use crate::correlation::CorrelationEvent;
-use crate::dns_eventlog::collect_stoppable;
+use crate::dns_eventlog::{DnsCollectorStats, DnsCounts, DnsObservation, collect_stoppable};
 use crate::dns_mapping::{DnsMapping, DnsStorage, LookupResult};
 use crate::etw::{EtwCallback, probe_stoppable};
 use crate::flow_stats::{FLOW_STATS_TTL_US, FlowStats};
@@ -60,7 +60,11 @@ pub struct LiveMonitorSnapshot {
     pub complete: bool,
     pub dns_events: u64,
     pub dns_mapped: u64,
+    pub dns_records: u64,
     pub dns_running: bool,
+    pub dns_counts: DnsCounts,
+    pub dropped_dns: u64,
+    pub dns_error: Option<String>,
 }
 
 /// Итог непрерывного мониторинга
@@ -80,6 +84,8 @@ pub struct LiveMonitorResult {
     pub dns_records: u64,
     pub dropped_dns: u64,
     pub dns_error: Option<String>,
+    pub dns_counts: DnsCounts,
+    pub domain_map: std::collections::HashMap<(u32, FlowKey), LookupResult>,
 }
 
 /// Текущее время Unix в микросекундах — общая шкала
@@ -121,6 +127,61 @@ fn drain_queue(
     drained
 }
 
+/// Считаем все разобранные целевые события, но записываем только
+/// успешные ответы с IPv4. Выбор целевого PID строго по снимку процессов.
+fn record_dns_observation(
+    observation: DnsObservation,
+    tracker: &TargetPidTracker,
+    storage: &mut DnsStorage,
+    target_events: &AtomicU64,
+    records: &AtomicU64,
+) {
+    let Some(pid) = observation
+        .client_pid
+        .filter(|pid| tracker.pids().contains(pid))
+    else {
+        return;
+    };
+    target_events.fetch_add(1, Ordering::Relaxed);
+    if observation.status != Some(0) || !matches!(observation.query_type, 1 | 28) {
+        return;
+    }
+    for ipv4 in observation.ipv4_addresses {
+        if storage.record(DnsMapping {
+            pid,
+            ipv4,
+            domain: observation.query_name.clone(),
+            timestamp_us: observation.timestamp_us,
+        }) {
+            records.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Сопоставляем только подтверждённые PID, IP и время последнего
+/// исходящего пакета. Сохраняем неоднозначность, не подбираем домен по IP.
+fn matched_domains(
+    storage: &DnsStorage,
+    flows: &[FlowStats],
+    now_us: u64,
+) -> std::collections::HashMap<(u32, FlowKey), LookupResult> {
+    let mut domains = std::collections::HashMap::new();
+    if storage.is_empty() {
+        return domains;
+    }
+    for flow in flows {
+        if let Some(last_outbound) = flow.last_outbound_us
+            && now_us.saturating_sub(last_outbound) <= FLOW_STATS_TTL_US
+        {
+            let result = storage.lookup(flow.pid, flow.flow_key.remote_ip, last_outbound);
+            if !matches!(result, LookupResult::Unknown) {
+                domains.insert((flow.pid, flow.flow_key), result);
+            }
+        }
+    }
+    domains
+}
+
 /// Непрерывный мониторинг: параллельные сборщики ETW и Npcap
 /// пишут события в очередь через неблокирующий try_send,
 /// главный поток обрабатывает их через MonitorPipeline
@@ -151,6 +212,7 @@ pub fn run_live_monitor(
     let max_etw_delay_us = Arc::new(AtomicU64::new(0));
     let max_packet_delay_us = Arc::new(AtomicU64::new(0));
     let dropped_dns = Arc::new(AtomicU64::new(0));
+    let dns_stats = Arc::new(DnsCollectorStats::default());
     let dns_target_events = Arc::new(AtomicU64::new(0));
     let dns_records = Arc::new(AtomicU64::new(0));
     let (dns_sender, dns_receiver) =
@@ -209,15 +271,20 @@ pub fn run_live_monitor(
     let dns_sender_for_task = dns_sender.clone();
     let dns_dropped_for_task = Arc::clone(&dropped_dns);
     let dns_stop = Arc::clone(&stop);
+    let dns_stats_for_task = Arc::clone(&dns_stats);
     let dns_task = thread::spawn(move || -> Result<(), String> {
         let dns_sender = dns_sender_for_task;
         let dns_dropped = dns_dropped_for_task;
 
-        collect_stoppable(&dns_stop, &mut |observation| {
-            if dns_sender.try_send(observation).is_err() {
-                dns_dropped.fetch_add(1, Ordering::Relaxed);
-            }
-        })
+        collect_stoppable(
+            &dns_stop,
+            &mut |observation| {
+                if dns_sender.try_send(observation).is_err() {
+                    dns_dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            &dns_stats_for_task,
+        )
         .map_err(|error| format!("DNS error: {error}"))
     });
 
@@ -261,36 +328,32 @@ pub fn run_live_monitor(
             break;
         }
 
-        // Обработка DNS-событий из очереди
-        if !dns_disabled {
-            for _ in 0..DNS_DRAIN_LIMIT {
-                match dns_receiver.try_recv() {
-                    Ok(observation) => {
-                        // Фильтрация по целевым PID
-                        let pid = match observation.client_pid {
-                            Some(pid) if tracker.pids().contains(&pid) => pid,
-                            _ => continue,
-                        };
+        // DNS может завершиться независимо от ETW/Npcap.
+        // Не публикуем домены из неполного DNS-потока.
+        if !dns_disabled && dns_task.is_finished() {
+            dns_storage.clear();
+            dns_disabled = true;
+            dns_error = Some("DNS worker ended unexpectedly".to_string());
+        }
+        if !dns_disabled && dropped_dns.load(Ordering::Relaxed) > 0 {
+            dns_storage.clear();
+            dns_disabled = true;
+            dns_error = Some("DNS queue overflow".to_string());
+        }
 
-                        // Увеличиваем счётчик только после успешной проверки PID
-                        dns_target_events.fetch_add(1, Ordering::Relaxed);
-
-                        // Создание DnsMapping для каждого IPv4
-                        for ipv4 in &observation.ipv4_addresses {
-                            let mapping = DnsMapping {
-                                pid,
-                                ipv4: *ipv4,
-                                domain: observation.query_name.clone(),
-                                timestamp_us: observation.timestamp_us,
-                            };
-
-                            if dns_storage.record(mapping) {
-                                dns_records.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    }
-                    Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
-                }
+        // Даже после отключения сопоставления освобождаем очередь,
+        // чтобы не считать намеренно отброшенные события переполнением.
+        for _ in 0..DNS_DRAIN_LIMIT {
+            match dns_receiver.try_recv() {
+                Ok(observation) if !dns_disabled => record_dns_observation(
+                    observation,
+                    &tracker,
+                    &mut dns_storage,
+                    &dns_target_events,
+                    &dns_records,
+                ),
+                Ok(_) => {}
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
             }
         }
 
@@ -319,9 +382,10 @@ pub fn run_live_monitor(
             dns_storage.cleanup_expired(now_us.saturating_sub(FLOW_STATS_TTL_US));
 
             // Проверка переполнения DNS-очереди
-            if dropped_dns.load(Ordering::Relaxed) > 0 {
+            if !dns_disabled && dropped_dns.load(Ordering::Relaxed) > 0 {
                 dns_storage.clear();
                 dns_disabled = true;
+                dns_error = Some("DNS queue overflow".to_string());
             }
 
             // Обновление целевых PID; отсутствие целевого
@@ -344,12 +408,14 @@ pub fn run_live_monitor(
                                 // При ошибке обновления PID очищаем DNS-хранилище
                                 dns_storage.clear();
                                 dns_disabled = true;
+                                dns_error = Some("PID update rejected".to_string());
                             }
                             Err(ReorderError::BufferFull) => {
                                 pid_update_rejected = true;
                                 // При ошибке обновления PID очищаем DNS-хранилище
                                 dns_storage.clear();
                                 dns_disabled = true;
+                                dns_error = Some("PID update rejected".to_string());
                             }
                         }
                     }
@@ -357,6 +423,9 @@ pub fn run_live_monitor(
                 Err(error) => {
                     eprintln!("process list error: {error}");
                     process_refresh_error = true;
+                    dns_storage.clear();
+                    dns_disabled = true;
+                    dns_error = Some(format!("DNS PID refresh error: {error}"));
                 }
             }
 
@@ -379,22 +448,7 @@ pub fn run_live_monitor(
                 let mut pids: Vec<u32> = tracker.pids().iter().copied().collect();
                 pids.sort_unstable();
 
-                // Вычисляем DNS-домены для каждого потока
-                let mut domain_map = std::collections::HashMap::new();
-                if !dns_disabled {
-                    for flow in &snapshot.monitor.flows {
-                        if let Some(last_outbound) = flow.last_outbound_us {
-                            let result = dns_storage.lookup(
-                                flow.pid,
-                                flow.flow_key.remote_ip,
-                                last_outbound,
-                            );
-                            if !matches!(result, LookupResult::Unknown) {
-                                domain_map.insert((flow.pid, flow.flow_key), result);
-                            }
-                        }
-                    }
-                }
+                let domain_map = matched_domains(&dns_storage, &snapshot.monitor.flows, now_us);
 
                 on_stats(&LiveMonitorSnapshot {
                     flows: snapshot.monitor.flows.clone(),
@@ -411,7 +465,11 @@ pub fn run_live_monitor(
                     complete: snapshot.monitor.complete,
                     dns_events: dns_target_events.load(Ordering::Relaxed),
                     dns_mapped: dns_storage.len() as u64,
+                    dns_records: dns_records.load(Ordering::Relaxed),
                     dns_running: !dns_disabled,
+                    dns_counts: dns_stats.counts(),
+                    dropped_dns: dropped_dns.load(Ordering::Relaxed),
+                    dns_error: dns_error.clone(),
                 });
             }
         }
@@ -438,6 +496,19 @@ pub fn run_live_monitor(
             dns_error = Some("DNS worker panicked".to_string());
             dns_storage.clear();
             dns_disabled = true;
+        }
+    }
+
+    // После завершения DNS-потока очередь больше не пополняется.
+    if !dns_disabled && dropped_dns.load(Ordering::Relaxed) == 0 {
+        while let Ok(observation) = dns_receiver.try_recv() {
+            record_dns_observation(
+                observation,
+                &tracker,
+                &mut dns_storage,
+                &dns_target_events,
+                &dns_records,
+            );
         }
     }
 
@@ -484,6 +555,9 @@ pub fn run_live_monitor(
 
     // При ошибке DNS или переполнении DNS-очереди
     // отключаем DNS-сопоставление
+    if dropped_dns > 0 && dns_error.is_none() {
+        dns_error = Some("DNS queue overflow".to_string());
+    }
     if dns_error.is_some() || dns_disabled || dropped_dns > 0 {
         dns_storage.clear();
     }
@@ -501,6 +575,7 @@ pub fn run_live_monitor(
         snapshot.monitor.udp_candidates.clear();
     }
 
+    let domain_map = matched_domains(&dns_storage, &snapshot.monitor.flows, unix_now_us());
     Ok(LiveMonitorResult {
         snapshot,
         dropped_etw,
@@ -517,5 +592,106 @@ pub fn run_live_monitor(
         dns_records,
         dropped_dns,
         dns_error,
+        dns_counts: dns_stats.counts(),
+        domain_map,
     })
+}
+
+#[cfg(test)]
+mod dns_tests {
+    use super::*;
+    use crate::network::Protocol;
+    use crate::processes::ProcessInfo;
+
+    fn target() -> TargetPidTracker {
+        let mut tracker = TargetPidTracker::new("game.exe");
+        tracker.update(&[ProcessInfo {
+            pid: 42,
+            name: "game.exe".to_string(),
+        }]);
+        tracker
+    }
+
+    fn observation(pid: Option<u32>, status: Option<u32>, query_type: u32) -> DnsObservation {
+        DnsObservation {
+            event_id: 3008,
+            event_version: 0,
+            timestamp: String::new(),
+            timestamp_us: 1_000_000,
+            client_pid: pid,
+            query_name: "example.com".to_string(),
+            query_type,
+            status,
+            ipv4_addresses: vec![Ipv4Addr::new(198, 18, 15, 95)],
+        }
+    }
+
+    #[test]
+    fn counts_target_events_but_records_only_successful_address_answers() {
+        let tracker = target();
+        let mut storage = DnsStorage::new();
+        let events = AtomicU64::new(0);
+        let records = AtomicU64::new(0);
+        for obs in [
+            observation(Some(42), Some(0), 28),
+            observation(Some(42), Some(9501), 1),
+            observation(Some(42), Some(0), 12),
+            observation(Some(42), None, 1),
+            observation(Some(43), Some(0), 1),
+            observation(None, Some(0), 1),
+        ] {
+            record_dns_observation(obs, &tracker, &mut storage, &events, &records);
+        }
+        assert_eq!(events.load(Ordering::Relaxed), 4);
+        assert_eq!(records.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            storage.lookup(42, Ipv4Addr::new(198, 18, 15, 95), 1_000_001),
+            LookupResult::Unique("example.com".to_string()),
+        );
+        assert_eq!(
+            storage.lookup(43, Ipv4Addr::new(198, 18, 15, 95), 1_000_001),
+            LookupResult::Unknown,
+        );
+    }
+
+    #[test]
+    fn domain_matching_respects_outbound_time_and_flow_expiry() {
+        let mut storage = DnsStorage::new();
+        let ip = Ipv4Addr::new(198, 18, 15, 95);
+        assert!(storage.record(DnsMapping {
+            pid: 42,
+            ipv4: ip,
+            domain: "example.com".to_string(),
+            timestamp_us: 1_000_000,
+        }));
+        let key = FlowKey {
+            protocol: Protocol::Tcp,
+            local_ip: Ipv4Addr::new(192, 168, 10, 185),
+            local_port: 50000,
+            remote_ip: ip,
+            remote_port: 443,
+        };
+        let mut flow = FlowStats {
+            pid: 42,
+            flow_key: key,
+            outbound_packets: 1,
+            inbound_packets: 0,
+            outbound_bytes: 64,
+            inbound_bytes: 0,
+            last_outbound_us: Some(999_999),
+            last_inbound_us: None,
+        };
+        assert!(matched_domains(&storage, &[flow.clone()], 2_000_000).is_empty());
+        flow.last_outbound_us = Some(1_000_001);
+        assert_eq!(
+            matched_domains(&storage, &[flow.clone()], 2_000_000).get(&(42, key)),
+            Some(&LookupResult::Unique("example.com".to_string())),
+        );
+        assert!(
+            matched_domains(&storage, &[flow.clone()], 1_000_001 + FLOW_STATS_TTL_US + 1,)
+                .is_empty()
+        );
+        flow.last_outbound_us = None;
+        assert!(matched_domains(&storage, &[flow], 2_000_000).is_empty());
+    }
 }
