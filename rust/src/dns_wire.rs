@@ -96,96 +96,109 @@ pub fn parse_dns_message(payload: &[u8]) -> Option<DnsMessage> {
 
     let questions_count = u16::from_be_bytes([payload[4], payload[5]]);
     let answers_count = u16::from_be_bytes([payload[6], payload[7]]);
-    let authority_count = u16::from_be_bytes([payload[8], payload[9]]);
-    let additional_count = u16::from_be_bytes([payload[10], payload[11]]);
+    let _authority_count = u16::from_be_bytes([payload[8], payload[9]]);
+    let _additional_count = u16::from_be_bytes([payload[10], payload[11]]);
 
-    let mut offset = 12;
-
-    if questions_count == 0 {
+    if questions_count != 1 {
         return None;
     }
+
+    let mut offset = 12;
 
     let (query_name, _) = parse_dns_name(payload, &mut offset)?;
     if offset + 4 > payload.len() {
         return None;
     }
 
-    let _query_class = u16::from_be_bytes([payload[offset], payload[offset + 1]]);
-    offset += 2;
     let query_type = u16::from_be_bytes([payload[offset], payload[offset + 1]]);
     offset += 2;
+    let query_class = u16::from_be_bytes([payload[offset], payload[offset + 1]]);
+    offset += 2;
+    if query_class != 1 {
+        return None;
+    }
 
-    let query_name_for_check = query_name.clone();
     let mut result = DnsMessage {
         transaction_id,
         is_response,
-        query_name,
+        query_name: query_name.clone(),
         query_type,
         ipv4_addresses: Vec::new(),
     };
 
-    // Track CNAME chain
-    let mut cname_targets: Vec<String> = Vec::new();
-    const MAX_CNAME_DEPTH: usize = 10;
+    // Collect Answer-section records; Authority and Additional are ignored.
+    let mut cname_targets: Vec<(String, String)> = Vec::new();
+    let mut a_records: Vec<(String, std::net::Ipv4Addr)> = Vec::new();
 
-    let total_records = answers_count + authority_count + additional_count;
-    for _ in 0..total_records {
-        if offset + 2 > payload.len() {
-            break;
-        }
-
-        let name_offset_before = offset;
-        let (_, _) = match parse_dns_name(payload, &mut offset) {
-            Some(v) => v,
-            None => break,
-        };
+    for _ in 0..answers_count {
+        let owner_offset = offset;
+        let (_, _) = parse_dns_name(payload, &mut offset)?;
 
         if offset + 10 > payload.len() {
-            break;
+            return None;
         }
 
         let record_type = u16::from_be_bytes([payload[offset], payload[offset + 1]]);
         offset += 2;
-        let _record_class = u16::from_be_bytes([payload[offset], payload[offset + 1]]);
+        let record_class = u16::from_be_bytes([payload[offset], payload[offset + 1]]);
         offset += 2;
-        let _ttl = u32::from_be_bytes([
-            payload[offset],
-            payload[offset + 1],
-            payload[offset + 2],
-            payload[offset + 3],
-        ]);
-        offset += 4;
+        offset += 4; // TTL
         let data_len = u16::from_be_bytes([payload[offset], payload[offset + 1]]) as usize;
         offset += 2;
 
         if offset + data_len > payload.len() {
-            break;
+            return None;
         }
 
-        if record_type == 5 && cname_targets.len() < MAX_CNAME_DEPTH {
-            // CNAME record - parse the target name from data section
-            let data_offset = offset;
-            let mut temp_offset = data_offset;
-            let (cname_name, _) = parse_dns_name(payload, &mut temp_offset)?;
-            cname_targets.push(cname_name);
-        } else if record_type == 1 && data_len == 4 {
-            // A record - check if it belongs to the query or CNAME chain
-            let record_name = parse_record_name_at_offset(payload, name_offset_before)?;
-            let is_valid = record_name == query_name_for_check
-                || cname_targets.iter().any(|cname| cname == &record_name);
+        if record_class != 1 {
+            offset += data_len;
+            continue;
+        }
 
-            if is_valid {
-                let ip = std::net::Ipv4Addr::new(
-                    payload[offset],
-                    payload[offset + 1],
-                    payload[offset + 2],
-                    payload[offset + 3],
-                );
-                result.ipv4_addresses.push(ip);
-            }
+        if record_type == 5 {
+            let mut data_offset = offset;
+            let (target, _) = parse_dns_name(payload, &mut data_offset)?;
+            let owner = parse_record_name_at_offset(payload, owner_offset)?;
+            cname_targets.push((owner.to_lowercase(), target.to_lowercase()));
+        } else if record_type == 1 && data_len == 4 {
+            let owner = parse_record_name_at_offset(payload, owner_offset)?;
+            let ip = std::net::Ipv4Addr::new(
+                payload[offset],
+                payload[offset + 1],
+                payload[offset + 2],
+                payload[offset + 3],
+            );
+            a_records.push((owner.to_lowercase(), ip));
         }
 
         offset += data_len;
+    }
+
+    // Walk the CNAME chain from the query name, detecting cycles,
+    // independently of the record order in the answer section.
+    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut current = query_name.to_lowercase();
+    visited.insert(current.clone());
+    let mut resolved = current.clone();
+
+    loop {
+        let next = cname_targets
+            .iter()
+            .find(|(owner, _)| owner == &current)
+            .map(|(_, target)| target.clone());
+        match next {
+            Some(target) if visited.insert(target.clone()) => {
+                current = target.clone();
+                resolved = target;
+            }
+            _ => break,
+        }
+    }
+
+    for (owner, ip) in a_records {
+        if owner == resolved {
+            result.ipv4_addresses.push(ip);
+        }
     }
 
     Some(result)
@@ -495,7 +508,7 @@ mod tests {
         payload.extend_from_slice(&0x1234u16.to_be_bytes());
         payload.extend_from_slice(&0x8180u16.to_be_bytes());
         payload.extend_from_slice(&1u16.to_be_bytes());
-        payload.extend_from_slice(&2u16.to_be_bytes());
+        payload.extend_from_slice(&3u16.to_be_bytes());
         payload.extend_from_slice(&0u16.to_be_bytes());
         payload.extend_from_slice(&0u16.to_be_bytes());
 
@@ -523,12 +536,31 @@ mod tests {
             cname_data.extend_from_slice(label.as_bytes());
         }
         cname_data.push(0);
-        let cname_name_offset = payload.len() + 2;
+        let _cname_name_offset = payload.len() + 2;
         payload.extend_from_slice(&(cname_data.len() as u16).to_be_bytes());
         payload.extend_from_slice(&cname_data);
 
-        // A: target.com -> 1.2.3.4 (pointer to target.com name computed dynamically)
-        let name_pointer_offset = 0xC000 | (cname_name_offset as u16 & 0x3FFF);
+        // CNAME: target.com -> final.com (second hop)
+        for label in "target.com".split('.') {
+            payload.push(label.len() as u8);
+            payload.extend_from_slice(label.as_bytes());
+        }
+        payload.push(0);
+        payload.extend_from_slice(&5u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&300u32.to_be_bytes());
+        let mut cname2_data = Vec::new();
+        for label in "final.com".split('.') {
+            cname2_data.push(label.len() as u8);
+            cname2_data.extend_from_slice(label.as_bytes());
+        }
+        cname2_data.push(0);
+        let cname2_name_offset = payload.len() + 2;
+        payload.extend_from_slice(&(cname2_data.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&cname2_data);
+
+        // A: final.com -> 1.2.3.4 (pointer to final.com name computed dynamically)
+        let name_pointer_offset = 0xC000 | (cname2_name_offset as u16 & 0x3FFF);
         payload.extend_from_slice(&name_pointer_offset.to_be_bytes());
         payload.extend_from_slice(&1u16.to_be_bytes());
         payload.extend_from_slice(&1u16.to_be_bytes());
@@ -538,10 +570,214 @@ mod tests {
 
         let msg = parse_dns_message(&payload).unwrap();
         assert_eq!(msg.ipv4_addresses.len(), 1);
+        assert_eq!(msg.ipv4_addresses[0], std::net::Ipv4Addr::new(1, 2, 3, 4));
     }
 
     #[test]
     fn test_cname_cycle() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0x1234u16.to_be_bytes());
+        payload.extend_from_slice(&0x8180u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&2u16.to_be_bytes());
+        payload.extend_from_slice(&0u16.to_be_bytes());
+        payload.extend_from_slice(&0u16.to_be_bytes());
+
+        // Question: example.com
+        for label in "example.com".split('.') {
+            payload.push(label.len() as u8);
+            payload.extend_from_slice(label.as_bytes());
+        }
+        payload.push(0);
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+
+        // CNAME: example.com -> loop.com
+        for label in "example.com".split('.') {
+            payload.push(label.len() as u8);
+            payload.extend_from_slice(label.as_bytes());
+        }
+        payload.push(0);
+        payload.extend_from_slice(&5u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&300u32.to_be_bytes());
+        let mut cname_data = Vec::new();
+        for label in "loop.com".split('.') {
+            cname_data.push(label.len() as u8);
+            cname_data.extend_from_slice(label.as_bytes());
+        }
+        cname_data.push(0);
+        payload.extend_from_slice(&(cname_data.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&cname_data);
+
+        // CNAME: loop.com -> example.com (cycle back to the query name)
+        for label in "loop.com".split('.') {
+            payload.push(label.len() as u8);
+            payload.extend_from_slice(label.as_bytes());
+        }
+        payload.push(0);
+        payload.extend_from_slice(&5u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&300u32.to_be_bytes());
+        let mut cname2_data = Vec::new();
+        for label in "example.com".split('.') {
+            cname2_data.push(label.len() as u8);
+            cname2_data.extend_from_slice(label.as_bytes());
+        }
+        cname2_data.push(0);
+        payload.extend_from_slice(&(cname2_data.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&cname2_data);
+
+        // The cycle must not hang and must not yield addresses.
+        let msg = parse_dns_message(&payload).unwrap();
+        assert_eq!(msg.ipv4_addresses.len(), 0);
+    }
+
+    #[test]
+    fn test_aaaa_query_returns_no_ipv4() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0x1234u16.to_be_bytes());
+        payload.extend_from_slice(&0x8180u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&0u16.to_be_bytes());
+        payload.extend_from_slice(&0u16.to_be_bytes());
+
+        // Question: example.com, QTYPE=28 (AAAA)
+        for label in "example.com".split('.') {
+            payload.push(label.len() as u8);
+            payload.extend_from_slice(label.as_bytes());
+        }
+        payload.push(0);
+        payload.extend_from_slice(&28u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+
+        // Answer: AAAA record for example.com (16 bytes of data)
+        for label in "example.com".split('.') {
+            payload.push(label.len() as u8);
+            payload.extend_from_slice(label.as_bytes());
+        }
+        payload.push(0);
+        payload.extend_from_slice(&28u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&300u32.to_be_bytes());
+        payload.extend_from_slice(&16u16.to_be_bytes());
+        payload.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+
+        let msg = parse_dns_message(&payload).unwrap();
+        assert_eq!(msg.query_type, 28);
+        assert_eq!(msg.ipv4_addresses.len(), 0);
+    }
+
+    #[test]
+    fn test_unrelated_cname_and_a_excluded() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0x1234u16.to_be_bytes());
+        payload.extend_from_slice(&0x8180u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&2u16.to_be_bytes());
+        payload.extend_from_slice(&0u16.to_be_bytes());
+        payload.extend_from_slice(&0u16.to_be_bytes());
+
+        // Question: example.com
+        for label in "example.com".split('.') {
+            payload.push(label.len() as u8);
+            payload.extend_from_slice(label.as_bytes());
+        }
+        payload.push(0);
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+
+        // Unrelated CNAME: other.com -> target.com
+        for label in "other.com".split('.') {
+            payload.push(label.len() as u8);
+            payload.extend_from_slice(label.as_bytes());
+        }
+        payload.push(0);
+        payload.extend_from_slice(&5u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&300u32.to_be_bytes());
+        let mut cname_data = Vec::new();
+        for label in "target.com".split('.') {
+            cname_data.push(label.len() as u8);
+            cname_data.extend_from_slice(label.as_bytes());
+        }
+        cname_data.push(0);
+        payload.extend_from_slice(&(cname_data.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&cname_data);
+
+        // Unrelated A: target.com -> 1.2.3.4
+        for label in "target.com".split('.') {
+            payload.push(label.len() as u8);
+            payload.extend_from_slice(label.as_bytes());
+        }
+        payload.push(0);
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&300u32.to_be_bytes());
+        payload.extend_from_slice(&4u16.to_be_bytes());
+        payload.extend_from_slice(&[1, 2, 3, 4]);
+
+        let msg = parse_dns_message(&payload).unwrap();
+        assert_eq!(msg.ipv4_addresses.len(), 0);
+    }
+
+    #[test]
+    fn test_a_record_before_cname() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0x1234u16.to_be_bytes());
+        payload.extend_from_slice(&0x8180u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&2u16.to_be_bytes());
+        payload.extend_from_slice(&0u16.to_be_bytes());
+        payload.extend_from_slice(&0u16.to_be_bytes());
+
+        // Question: example.com
+        for label in "example.com".split('.') {
+            payload.push(label.len() as u8);
+            payload.extend_from_slice(label.as_bytes());
+        }
+        payload.push(0);
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+
+        // A: target.com -> 1.2.3.4 (listed before the CNAME pointing to it)
+        for label in "target.com".split('.') {
+            payload.push(label.len() as u8);
+            payload.extend_from_slice(label.as_bytes());
+        }
+        payload.push(0);
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&300u32.to_be_bytes());
+        payload.extend_from_slice(&4u16.to_be_bytes());
+        payload.extend_from_slice(&[1, 2, 3, 4]);
+
+        // CNAME: example.com -> target.com
+        for label in "example.com".split('.') {
+            payload.push(label.len() as u8);
+            payload.extend_from_slice(label.as_bytes());
+        }
+        payload.push(0);
+        payload.extend_from_slice(&5u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&300u32.to_be_bytes());
+        let mut cname_data = Vec::new();
+        for label in "target.com".split('.') {
+            cname_data.push(label.len() as u8);
+            cname_data.extend_from_slice(label.as_bytes());
+        }
+        cname_data.push(0);
+        payload.extend_from_slice(&(cname_data.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&cname_data);
+
+        let msg = parse_dns_message(&payload).unwrap();
+        assert_eq!(msg.ipv4_addresses.len(), 1);
+        assert_eq!(msg.ipv4_addresses[0], std::net::Ipv4Addr::new(1, 2, 3, 4));
+    }
+
+    #[test]
+    fn test_truncated_last_rr_rejected() {
         let mut payload = Vec::new();
         payload.extend_from_slice(&0x1234u16.to_be_bytes());
         payload.extend_from_slice(&0x8180u16.to_be_bytes());
@@ -559,15 +795,18 @@ mod tests {
         payload.extend_from_slice(&1u16.to_be_bytes());
         payload.extend_from_slice(&1u16.to_be_bytes());
 
-        // A: example.com -> 1.2.3.4
-        payload.extend_from_slice(&[0xC0, 0x0C]);
+        // A: example.com -> truncated RDATA (declared 4 bytes, only 2 present)
+        for label in "example.com".split('.') {
+            payload.push(label.len() as u8);
+            payload.extend_from_slice(label.as_bytes());
+        }
+        payload.push(0);
         payload.extend_from_slice(&1u16.to_be_bytes());
         payload.extend_from_slice(&1u16.to_be_bytes());
         payload.extend_from_slice(&300u32.to_be_bytes());
         payload.extend_from_slice(&4u16.to_be_bytes());
-        payload.extend_from_slice(&[1, 2, 3, 4]);
+        payload.extend_from_slice(&[1, 2]);
 
-        let msg = parse_dns_message(&payload).unwrap();
-        assert_eq!(msg.ipv4_addresses.len(), 1);
+        assert!(parse_dns_message(&payload).is_none());
     }
 }
