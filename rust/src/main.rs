@@ -2,6 +2,7 @@ mod correlation;
 mod dns_eventlog;
 mod dns_mapping;
 mod dns_trace;
+mod dns_wire;
 mod flow_stats;
 mod git_command;
 mod git_publish;
