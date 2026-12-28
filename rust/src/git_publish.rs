@@ -1,9 +1,9 @@
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::process::Command;
 
 use anyhow::{Context, Result, anyhow};
 
+use crate::git_command::git_command;
 use crate::podkop_rules;
 
 /// Результат публикации IP в Git-репозиторий
@@ -262,7 +262,7 @@ fn run_git(
     cwd: Option<&PathBuf>,
     timeout: std::time::Duration,
 ) -> Result<GitOutput> {
-    let mut command = Command::new("git");
+    let mut command = git_command();
     command.args(args);
     if let Some(dir) = cwd {
         command.current_dir(dir);

@@ -1,5 +1,6 @@
 mod correlation;
 mod flow_stats;
+mod git_command;
 mod git_publish;
 mod git_repository;
 mod gui;

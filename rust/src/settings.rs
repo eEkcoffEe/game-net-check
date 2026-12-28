@@ -68,7 +68,7 @@ pub fn check_git_connection(settings: &GitSettings) -> Result<String, String> {
     let branch_clone = branch.to_string();
 
     std::thread::spawn(move || {
-        let result = std::process::Command::new("git")
+        let result = crate::git_command::git_command()
             .args(["ls-remote", "--heads", &url_clone, &branch_clone])
             .output()
             .map_err(|error| format!("git ls-remote error: {error}"));
