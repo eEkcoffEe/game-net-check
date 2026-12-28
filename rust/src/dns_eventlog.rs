@@ -50,6 +50,7 @@ pub struct DnsObservation {
     pub event_id: u32,
     pub event_version: u32,
     pub timestamp: String,
+    pub timestamp_us: u64,
     pub client_pid: Option<u32>,
     pub query_name: String,
     pub query_type: u32,
@@ -83,6 +84,14 @@ fn ipv4_for_query_type(query_type: u32, query_results: &str) -> Vec<Ipv4Addr> {
     } else {
         Vec::new()
     }
+}
+
+/// Конвертирует FILETIME (100-нс intervals since 1601-01-01) в Unix timestamp в микросекундах.
+/// Возвращает None если время до эпохи Unix.
+fn filetime_to_unix_us(filetime: u64) -> Option<u64> {
+    filetime
+        .checked_sub(116_444_736_000_000_000)
+        .map(|v| v / 10)
 }
 
 fn format_filetime(filetime: u64) -> String {
@@ -211,10 +220,9 @@ fn build_observation(values: &[EVT_VARIANT]) -> Option<DnsObservation> {
     // Индекс 1: Event/System/Version
     let event_version = values.get(1).and_then(variant_u32).unwrap_or(0);
     // Индекс 2: Event/System/TimeCreated/@SystemTime (FileTime)
-    let timestamp = values
-        .get(2)
-        .and_then(variant_u64)
-        .and_then(format_filetime_opt)?;
+    let filetime_raw = values.get(2).and_then(variant_u64)?;
+    let timestamp = format_filetime_opt(filetime_raw)?;
+    let timestamp_us = filetime_to_unix_us(filetime_raw)?;
     // Индекс 3: Event/EventData/Data[@Name='ClientPID']
     let client_pid = values.get(3).and_then(variant_u32);
     // Индекс 4: Event/EventData/Data[@Name='QueryName']
@@ -248,6 +256,7 @@ fn build_observation(values: &[EVT_VARIANT]) -> Option<DnsObservation> {
         event_id,
         event_version,
         timestamp,
+        timestamp_us,
         client_pid,
         query_name,
         query_type,
@@ -641,6 +650,21 @@ mod tests {
     #[test]
     fn test_format_filetime_epoch() {
         assert_eq!(format_filetime(0), "1601-01-01 00:00:00.000 UTC");
+    }
+
+    #[test]
+    fn test_filetime_to_unix_us_epoch_start() {
+        assert_eq!(filetime_to_unix_us(116444736000000000), Some(0));
+    }
+
+    #[test]
+    fn test_filetime_to_unix_us_one_second_after_epoch() {
+        assert_eq!(filetime_to_unix_us(116444736010000000), Some(1000000));
+    }
+
+    #[test]
+    fn test_filetime_to_unix_us_before_epoch() {
+        assert_eq!(filetime_to_unix_us(116444735999999999), None);
     }
 
     #[test]
