@@ -39,7 +39,6 @@ impl App {
         self.copy_message = None;
         self.pending_export = None;
         self.monitored_process_name = Some(exe.clone());
-        self.selected_candidates.clear();
         if let Ok(mut slot) = self.snapshot.lock() {
             *slot = None;
         }

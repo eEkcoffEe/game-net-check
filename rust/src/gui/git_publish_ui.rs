@@ -12,18 +12,16 @@ impl App {
             return;
         }
 
-        // Filter to only selected candidates that are not in Git and not FakeIP
-        let selected_ips: Vec<String> = ips
+        // Собираем ВСЕ новые IP-кандидаты из полного снимка (независимо
+        // от прокрутки списка), исключая FakeIP и уже покрытые правилами
+        // Git. Ручной выбор кандидатов не используется.
+        let new_ips: Vec<String> = ips
             .into_iter()
-            .filter(|ip| {
-                self.selected_candidates.contains(ip)
-                    && !self.git_sync_state.is_ip_in_rules(ip)
-                    && !Self::is_fake_ip(ip)
-            })
+            .filter(|ip| !Self::is_fake_ip(ip) && !self.git_sync_state.is_ip_in_rules(ip))
             .collect();
 
-        if selected_ips.is_empty() {
-            self.copy_message = Some("Нет выбранных кандидатов для публикации".to_string());
+        if new_ips.is_empty() {
+            self.copy_message = Some("Нет новых кандидатов для публикации".to_string());
             return;
         }
 
@@ -41,7 +39,7 @@ impl App {
             &settings.branch,
             &settings.subnets_file,
             &process_name,
-            &selected_ips,
+            &new_ips,
         ) {
             Ok(preview) => {
                 self.publish_preview = Some(preview);

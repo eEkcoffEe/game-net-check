@@ -5,8 +5,8 @@ use eframe::egui;
 use super::theme::*;
 use super::widgets::*;
 use super::{
-    App, FlowKey, FlowStats, FlowStatus, ROW_HEIGHT, SnapshotView, SortColumn, SortState, TcpCandidate,
-    UdpCandidate, UdpSeverity,
+    App, FlowKey, FlowStats, FlowStatus, ROW_HEIGHT, SnapshotView, SortColumn, SortState,
+    TcpCandidate, UdpCandidate, UdpSeverity,
 };
 
 pub(super) fn compact_flows_table(

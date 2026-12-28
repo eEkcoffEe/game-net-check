@@ -40,18 +40,30 @@ impl GitSyncState {
     }
 
     pub fn is_ip_in_rules(&self, ip: &str) -> bool {
-        for subnet in &self.subnets {
-            if podkop_rules::is_ip_in_subnet(ip, subnet) {
-                return true;
-            }
-        }
-        false
+        // Адрес может приходить как "1.2.3.4", так и "1.2.3.4/32";
+        // нормализуем и проверяем покрытие всеми существующими CIDR-подсетями.
+        let Some(ip) = normalize_ipv4(ip) else {
+            return false;
+        };
+        self.subnets
+            .iter()
+            .any(|subnet| podkop_rules::is_ip_in_subnet(&ip, subnet))
     }
 
     #[allow(dead_code)] // Reserved for future domain checking
     pub fn is_domain_in_rules(&self, domain: &str) -> bool {
         self.domains.contains(domain)
     }
+}
+
+/// Приводит адрес к IPv4 без префикса: принимает как "1.2.3.4", так и
+/// "1.2.3.4/32". Возвращает None для некорректных значений.
+fn normalize_ipv4(ip: &str) -> Option<String> {
+    let ip_part = ip.split('/').next().unwrap_or(ip).trim();
+    ip_part
+        .parse::<std::net::Ipv4Addr>()
+        .ok()
+        .map(|addr| addr.to_string())
 }
 
 /// Получить путь к директории для хранения репозиториев.
@@ -257,5 +269,33 @@ mod tests {
         let name1 = repo_dir_name("https://github.com/user/repo.git");
         let name2 = repo_dir_name("https://github.com/user/repo.git");
         assert_eq!(name1, name2);
+    }
+
+    #[test]
+    fn test_is_ip_in_rules_accepts_bare_and_cidr() {
+        let mut state = GitSyncState::new();
+        state.subnets.insert("10.0.0.0/8".to_string());
+        assert!(state.is_ip_in_rules("10.1.2.3"));
+        assert!(state.is_ip_in_rules("10.1.2.3/32"));
+        assert!(!state.is_ip_in_rules("11.0.0.1"));
+        assert!(!state.is_ip_in_rules("11.0.0.1/32"));
+    }
+
+    #[test]
+    fn test_is_ip_in_rules_coverage_and_exact() {
+        let mut state = GitSyncState::new();
+        state.subnets.insert("192.168.1.0/24".to_string());
+        state.subnets.insert("10.0.0.5/32".to_string());
+        // Покрытие подсетью /24
+        assert!(state.is_ip_in_rules("192.168.1.77"));
+        assert!(state.is_ip_in_rules("192.168.1.77/32"));
+        assert!(!state.is_ip_in_rules("192.168.2.77"));
+        // Точное совпадение с записью /32
+        assert!(state.is_ip_in_rules("10.0.0.5"));
+        assert!(state.is_ip_in_rules("10.0.0.5/32"));
+        assert!(!state.is_ip_in_rules("10.0.0.6"));
+        // Некорректные значения
+        assert!(!state.is_ip_in_rules("not-an-ip"));
+        assert!(!state.is_ip_in_rules("not-an-ip/32"));
     }
 }

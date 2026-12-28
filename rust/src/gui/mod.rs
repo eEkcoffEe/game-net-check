@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,10 +21,10 @@ mod git_settings;
 mod monitor;
 mod panels;
 mod tables;
-mod theme;
-mod widgets;
 #[cfg(test)]
 mod tests;
+mod theme;
+mod widgets;
 
 use controls::ProcessSearch;
 use panels::{resize_handles, stats_cards, title_bar};
@@ -207,7 +206,6 @@ struct App {
     git_syncing: bool,
     icon_texture: Option<egui::TextureHandle>,
     // Состояние публикации в Git
-    selected_candidates: HashSet<String>,
     publish_preview: Option<crate::git_publish::PublishPreview>,
     publish_result_rx:
         Option<std::sync::mpsc::Receiver<Result<crate::git_publish::PublishResult, anyhow::Error>>>,
@@ -245,7 +243,6 @@ impl App {
             git_sync_state: GitSyncState::new(),
             git_syncing: false,
             icon_texture: None,
-            selected_candidates: HashSet::new(),
             publish_preview: None,
             publish_result_rx: None,
             publish_in_progress: false,

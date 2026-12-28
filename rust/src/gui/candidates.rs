@@ -165,19 +165,6 @@ impl App {
                         let synced = self.git_sync_state.status == SyncStatus::Success;
                         let is_fake = Self::is_fake_ip(ip);
 
-                        // Checkbox only for new IPs that are not FakeIP
-                        let can_select = !in_git && !is_fake && synced;
-                        let mut selected = self.selected_candidates.contains(ip);
-
-                        if can_select {
-                            ui.add(egui::Checkbox::new(&mut selected, ""));
-                            if selected {
-                                self.selected_candidates.insert(ip.clone());
-                            } else {
-                                self.selected_candidates.remove(ip);
-                            }
-                        }
-
                         let (display_ip, color) = if in_git {
                             (format!("{ip} [Уже в Git]"), GREEN)
                         } else if is_fake {
@@ -189,7 +176,7 @@ impl App {
                         };
                         paint_text(
                             ui,
-                            line.left_center() + egui::vec2(20.0, 0.0),
+                            line.left_center(),
                             egui::Align2::LEFT_CENTER,
                             display_ip,
                             regular(14.0),
@@ -236,8 +223,16 @@ impl App {
         {
             self.save_candidate_ips();
         }
-        // Кнопка публикации в Git
-        let git_enabled = enabled && self.git_sync_state.status == SyncStatus::Success;
+        // Кнопка публикации в Git: только при наличии новых кандидатов
+        // (не FakeIP и не покрытых правилами Git), успешной синхронизации
+        // и отсутствии активной публикации или открытого предпросмотра.
+        let has_new_candidates = ips
+            .iter()
+            .any(|ip| !Self::is_fake_ip(ip) && !self.git_sync_state.is_ip_in_rules(ip));
+        let git_enabled = has_new_candidates
+            && self.git_sync_state.status == SyncStatus::Success
+            && !self.publish_in_progress
+            && self.publish_preview.is_none();
         if action_button(
             ui,
             box_rect(x + 348.0, by, 120.0, 34.0),
@@ -247,9 +242,13 @@ impl App {
             ActionStyle::Outline,
         )
         .on_hover_text(if git_enabled {
-            "Опубликовать IP в Git-репозиторий"
-        } else {
+            "Опубликовать новые IP в Git-репозиторий"
+        } else if self.publish_in_progress || self.publish_preview.is_some() {
+            "Публикация уже выполняется"
+        } else if self.git_sync_state.status != SyncStatus::Success {
             "Сначала синхронизируйте репозиторий"
+        } else {
+            "Нет новых кандидатов для публикации"
         })
         .clicked()
         {

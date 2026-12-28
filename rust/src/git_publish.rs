@@ -1,3 +1,4 @@
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -24,6 +25,19 @@ pub struct PublishPreview {
     pub added_subnets: Vec<String>,
     pub skipped_subnets: Vec<String>,
     pub file_diff: String,
+}
+
+/// Нормализует IPv4-кандидата в запись CIDR /32. Принимает адреса как с
+/// суффиксом /32, так и без него. Возвращает None для некорректных адресов,
+/// чтобы не создавать записи вида "IP/32/32".
+fn normalize_to_cidr32(entry: &str) -> Option<String> {
+    let mut parts = entry.split('/');
+    let ip: Ipv4Addr = parts.next()?.trim().parse().ok()?;
+    match (parts.next(), parts.next()) {
+        (None, None) => Some(format!("{ip}/32")),
+        (Some("32"), None) => Some(format!("{ip}/32")),
+        _ => None,
+    }
 }
 
 /// Генерирует предварительный просмотр изменений без выполнения commit/push
@@ -53,8 +67,11 @@ pub fn preview_publish(
         String::new()
     };
 
-    // 3. Преобразовать IP в CIDR /32 и использовать podkop_rules::parse_and_merge
-    let subnet_entries: Vec<String> = candidate_ips.iter().map(|ip| format!("{ip}/32")).collect();
+    // 3. Приводим IP к CIDR /32 (с /32 и без него) и используем podkop_rules::parse_and_merge
+    let subnet_entries: Vec<String> = candidate_ips
+        .iter()
+        .filter_map(|ip| normalize_to_cidr32(ip))
+        .collect();
 
     let merge_result = podkop_rules::parse_and_merge(
         process_name,
@@ -111,8 +128,11 @@ pub fn publish_ips(
         String::new()
     };
 
-    // 3. Преобразовать IP в CIDR /32 и использовать podkop_rules::parse_and_merge
-    let subnet_entries: Vec<String> = candidate_ips.iter().map(|ip| format!("{ip}/32")).collect();
+    // 3. Приводим IP к CIDR /32 (с /32 и без него) и используем podkop_rules::parse_and_merge
+    let subnet_entries: Vec<String> = candidate_ips
+        .iter()
+        .filter_map(|ip| normalize_to_cidr32(ip))
+        .collect();
 
     let merge_result = podkop_rules::parse_and_merge(
         process_name,
@@ -302,5 +322,39 @@ mod tests {
         assert_eq!(result.added_subnets.len(), 1);
         assert_eq!(result.skipped_subnets.len(), 1);
         assert_eq!(result.commit_hash, "abc123");
+    }
+
+    #[test]
+    fn test_normalize_to_cidr32() {
+        //IPv4 без префикса и с /32 — оба варианта корректны
+        assert_eq!(
+            normalize_to_cidr32("10.1.2.3"),
+            Some("10.1.2.3/32".to_string())
+        );
+        assert_eq!(
+            normalize_to_cidr32("10.1.2.3/32"),
+            Some("10.1.2.3/32".to_string())
+        );
+        //Двойной суффикс и чужие префиксы не допускаются
+        assert_eq!(normalize_to_cidr32("10.1.2.3/32/32"), None);
+        assert_eq!(normalize_to_cidr32("10.1.2.3/24"), None);
+        //Некорректные адреса
+        assert_eq!(normalize_to_cidr32("not-an-ip"), None);
+        assert_eq!(normalize_to_cidr32("not-an-ip/32"), None);
+        assert_eq!(normalize_to_cidr32(""), None);
+    }
+
+    #[test]
+    fn test_normalized_entries_merge_without_double_suffix() {
+        let entries: Vec<String> = ["10.1.2.3", "10.1.2.3/32", "bad"]
+            .iter()
+            .filter_map(|entry| normalize_to_cidr32(entry))
+            .collect();
+        let result = podkop_rules::parse_and_merge("game.exe", "", "", &[], &entries);
+        //Дубликат "10.1.2.3/32" пропущен, некорректный адрес отброшен
+        assert_eq!(result.added_subnets, vec!["10.1.2.3/32"]);
+        assert_eq!(result.skipped_subnets, vec!["10.1.2.3/32"]);
+        assert!(result.invalid_lines.is_empty());
+        assert_eq!(result.subnets_content, "//game.exe\n10.1.2.3/32\n");
     }
 }

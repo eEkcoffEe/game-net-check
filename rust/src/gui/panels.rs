@@ -3,8 +3,8 @@ use eframe::egui;
 use crate::network::Protocol;
 
 use super::theme::*;
-use super::{App, SnapshotView};
 use super::widgets::*;
+use super::{App, SnapshotView};
 
 pub(super) fn title_bar(
     ui: &mut egui::Ui,
