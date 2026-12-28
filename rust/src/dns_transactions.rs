@@ -76,20 +76,24 @@ impl DnsTransactionTracker {
 
         // Требование 6: При конфликте запросов с одинаковыми FlowKey и transaction_id
         // блокируем транзакцию до истечения срока ожидания
-        if let Some(existing) = self.transactions.get(&key) {
+        if let Some(existing) = self.transactions.get_mut(&key) {
             if existing.pid != pid
                 || existing.query_name.to_lowercase() != dns_msg.query_name.to_lowercase()
             {
-                if let Some(tx) = self.transactions.get_mut(&key) {
-                    tx.blocked = true;
-                }
+                // Требование 2: Повторный запрос не снимает блокировку
+                existing.blocked = true;
                 return;
             }
         }
 
+        // Требование 3: Удаляем просроченные транзакции перед добавлением
+        self.cleanup_expired(packet.capture_time_us);
+
         // Требование 7: Ограничиваем хранилище 4096 транзакциями
+        // При переполнении не вытесняем активные записи — отключаем сопоставление
         if self.transactions.len() >= MAX_TRANSACTIONS {
-            self.evict_oldest_transaction();
+            self.transactions.clear();
+            return;
         }
 
         let transaction = DnsTransaction {
@@ -152,10 +156,9 @@ impl DnsTransactionTracker {
         }
 
         // Требование 2: Совпадающий подтверждённый PID
-        if let Some(pid) = pid {
-            if pid != transaction.pid {
-                return mappings;
-            }
+        // Требую строго: pid == Some(transaction.pid)
+        if pid != Some(transaction.pid) {
+            return mappings;
         }
 
         // Требование 4: После успешного сопоставления удаляем транзакцию
@@ -393,6 +396,69 @@ mod tests {
             create_packet_event(Direction::Inbound, flow_key, 11_001_000, Some(dns_response));
 
         let mappings = tracker.observe(&response_packet, Some(1234));
+        assert_eq!(mappings.len(), 0);
+    }
+
+    #[test]
+    fn test_unknown_pid_response() {
+        let mut tracker = DnsTransactionTracker::new();
+        let flow_key = create_flow_key(5353, 53);
+        let dns_query = create_dns_query("example.com", 0x1234);
+        let query_packet =
+            create_packet_event(Direction::Outbound, flow_key, 1000, Some(dns_query));
+        tracker.observe(&query_packet, Some(1234));
+
+        let dns_response =
+            create_dns_response("example.com", 0x1234, &[Ipv4Addr::new(93, 184, 216, 34)]);
+        let response_packet =
+            create_packet_event(Direction::Inbound, flow_key, 2000, Some(dns_response));
+        let mappings = tracker.observe(&response_packet, None);
+        assert_eq!(mappings.len(), 0);
+    }
+
+    #[test]
+    fn test_conflict_maintains_block() {
+        let mut tracker = DnsTransactionTracker::new();
+        let flow_key = create_flow_key(5353, 53);
+        let dns_query1 = create_dns_query("example.com", 0x1234);
+        let query_packet1 =
+            create_packet_event(Direction::Outbound, flow_key, 1000, Some(dns_query1));
+        tracker.observe(&query_packet1, Some(1234));
+
+        let dns_query2 = create_dns_query("different.com", 0x1234);
+        let query_packet2 =
+            create_packet_event(Direction::Outbound, flow_key, 1100, Some(dns_query2));
+        tracker.observe(&query_packet2, Some(5678));
+
+        let dns_response =
+            create_dns_response("example.com", 0x1234, &[Ipv4Addr::new(93, 184, 216, 34)]);
+        let response_packet =
+            create_packet_event(Direction::Inbound, flow_key, 2000, Some(dns_response));
+        let mappings = tracker.observe(&response_packet, Some(1234));
+        assert_eq!(mappings.len(), 0);
+    }
+
+    #[test]
+    fn test_overflow_clears_all() {
+        let mut tracker = DnsTransactionTracker::new();
+        let flow_key = create_flow_key(5353, 53);
+
+        for i in 0..4096 {
+            let dns_query = create_dns_query(&format!("domain{}.com", i), i as u16);
+            let query_packet =
+                create_packet_event(Direction::Outbound, flow_key, i as u64, Some(dns_query));
+            tracker.observe(&query_packet, Some(1234));
+        }
+
+        let dns_query = create_dns_query("new.com", 9999);
+        let query_packet =
+            create_packet_event(Direction::Outbound, flow_key, 5000, Some(dns_query));
+        tracker.observe(&query_packet, Some(1234));
+
+        let old_response = create_dns_response("domain0.com", 0, &[Ipv4Addr::new(1, 1, 1, 1)]);
+        let old_packet =
+            create_packet_event(Direction::Inbound, flow_key, 6000, Some(old_response));
+        let mappings = tracker.observe(&old_packet, Some(1234));
         assert_eq!(mappings.len(), 0);
     }
 }

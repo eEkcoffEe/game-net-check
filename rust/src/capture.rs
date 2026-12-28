@@ -1,4 +1,4 @@
-use std::error::Error;
+﻿use std::error::Error;
 use std::io;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -170,7 +170,7 @@ fn parse_packet(
 
     // Разбираем DNS для UDP пакетов с портом 53
     let mut event = event;
-    if protocol == Protocol::Udp && (sport == 53 || dport == 53) {
+    if protocol == Protocol::Udp && remote_port == 53 {
         // Извлекаем UDP payload
         let udp_payload_start = offset + ihl + 8;
         let udp_payload_end = udp_payload_start + payload_len;
