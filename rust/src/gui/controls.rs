@@ -347,17 +347,23 @@ impl App {
         let right = window.right() - 12.0;
         source_badge(
             ui,
-            box_rect(right - 49.0, y + 158.0, 49.0, 20.0),
+            box_rect(right - 141.0, y + 158.0, 38.0, 20.0),
+            "ETW",
+            running && complete,
+            snapshot.map(|view| view.etw_events),
+        );
+        source_badge(
+            ui,
+            box_rect(right - 95.0, y + 158.0, 49.0, 20.0),
             "Npcap",
             running && complete,
             snapshot.map(|view| view.total_packets),
         );
-        source_badge(
+        super::panels::dns_badge(
             ui,
-            box_rect(right - 95.0, y + 158.0, 38.0, 20.0),
-            "ETW",
-            running && complete,
-            snapshot.map(|view| view.etw_events),
+            box_rect(right - 38.0, y + 158.0, 38.0, 20.0),
+            snapshot,
+            running,
         );
     }
 }

@@ -218,10 +218,7 @@ pub(super) fn stats_cards(ui: &egui::Ui, window: egui::Rect, snapshot: Option<&S
     });
     let udp = count.saturating_sub(tcp);
     let candidates = snapshot.map_or(0, SnapshotView::candidate_count);
-    let dns_events = snapshot.map_or(0, |view| view.dns_events as usize);
-    let dns_mapped = snapshot.map_or(0, |view| view.dns_mapped as usize);
-    let dns_running = snapshot.map_or(false, |view| view.dns_running);
-    let width = (window.width() - 24.0 - 16.0) / 6.0;
+    let width = (window.width() - 24.0 - 12.0) / 4.0;
     for (i, (title, value, color)) in [
         ("Соединения", count, TEXT),
         ("TCP", tcp, TEXT),
@@ -231,22 +228,12 @@ pub(super) fn stats_cards(ui: &egui::Ui, window: egui::Rect, snapshot: Option<&S
             candidates,
             if candidates > 0 { RED_TEXT } else { TEXT },
         ),
-        (
-            "DNS события",
-            dns_events,
-            if dns_running { GREEN } else { MUTED },
-        ),
-        (
-            "DNS домены",
-            dns_mapped,
-            if dns_mapped > 0 { GREEN } else { MUTED },
-        ),
     ]
     .into_iter()
     .enumerate()
     {
         let rect = box_rect(
-            window.left() + 12.0 + i as f32 * (width + 3.0),
+            window.left() + 12.0 + i as f32 * (width + 4.0),
             window.top() + 194.0,
             width,
             70.0,
@@ -254,7 +241,7 @@ pub(super) fn stats_cards(ui: &egui::Ui, window: egui::Rect, snapshot: Option<&S
         draw_panel(ui, rect, PANEL, 7, false);
         paint_text(
             ui,
-            egui::pos2(rect.left() + 6.0, rect.top() + 17.0),
+            egui::pos2(rect.left() + 10.0, rect.top() + 17.0),
             egui::Align2::LEFT_CENTER,
             title,
             regular(12.0),
@@ -262,13 +249,115 @@ pub(super) fn stats_cards(ui: &egui::Ui, window: egui::Rect, snapshot: Option<&S
         );
         paint_text(
             ui,
-            egui::pos2(rect.left() + 6.0, rect.top() + 49.0),
+            egui::pos2(rect.left() + 10.0, rect.top() + 47.0),
             egui::Align2::LEFT_CENTER,
             value.to_string(),
-            bold(18.0),
+            bold(21.0),
             color,
         );
     }
+}
+
+// DNS differs from ETW/Npcap: its failure must not imply a network failure.
+// A received target observation is evidence of data, not a liveness check.
+fn dns_state(
+    snapshot: Option<&SnapshotView>,
+    running: bool,
+) -> (&'static str, egui::Color32, egui::Color32) {
+    if !running {
+        ("DNS остановлен", MUTED, PANEL)
+    } else if snapshot.is_some_and(|view| !view.dns_running) {
+        ("DNS недоступен", RED_TEXT, RED_BG)
+    } else if snapshot.is_some_and(|view| view.dns_events > 0) {
+        ("DNS: есть данные", GREEN, GREEN_BG)
+    } else {
+        ("DNS ожидание", GOLD, GOLD_BG)
+    }
+}
+
+pub(super) fn dns_badge(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    snapshot: Option<&SnapshotView>,
+    running: bool,
+) {
+    let (state, color, background) = dns_state(snapshot, running);
+    draw_panel(ui, rect, background, 9, false);
+    paint_text(
+        ui,
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "DNS",
+        bold(12.0),
+        color,
+    );
+    ui.interact(rect, ui.id().with("dns_source"), egui::Sense::hover())
+        .on_hover_text(state);
+}
+
+pub(super) fn dns_status_bar(
+    ui: &mut egui::Ui,
+    window: egui::Rect,
+    snapshot: Option<&SnapshotView>,
+    running: bool,
+) {
+    let rect = box_rect(
+        window.left() + 12.0,
+        window.top() + 272.0,
+        window.width() - 24.0,
+        34.0,
+    );
+    let (state, color, _) = dns_state(snapshot, running);
+    let background = egui::Color32::from_rgb(0x1a, 0x29, 0x34);
+    let border = egui::Color32::from_rgb(0x2c, 0x42, 0x3f);
+    draw_panel(ui, rect, background, 6, false);
+    ui.painter().rect_stroke(
+        rect,
+        egui::CornerRadius::same(6),
+        egui::Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    let center_y = rect.center().y;
+    ui.painter()
+        .circle_filled(egui::pos2(rect.left() + 12.0, center_y), 3.5, color);
+    paint_text(
+        ui,
+        egui::pos2(rect.left() + 23.0, center_y),
+        egui::Align2::LEFT_CENTER,
+        state,
+        bold(12.0),
+        color,
+    );
+    // The current LiveMonitorSnapshot has target events and matched domains,
+    // but no counters for all received events or DNS queue drops.
+    // Show an em dash rather than a fictitious zero.
+    let target = snapshot.map_or_else(|| "—".to_owned(), |view| view.dns_events.to_string());
+    let domains = snapshot.map_or_else(|| "—".to_owned(), |view| view.dns_mapped.to_string());
+    let fields = [
+        (0.25, 0.44, "Получено", "—".to_owned()),
+        (0.44, 0.65, "Целевые", target),
+        (0.65, 0.83, "Домены", domains),
+        (0.83, 1.00, "Потери", "—".to_owned()),
+    ];
+    for (start, end, label, value) in fields {
+        let cell = box_rect(
+            rect.left() + rect.width() * start,
+            rect.top(),
+            rect.width() * (end - start) - 5.0,
+            rect.height(),
+        );
+        ui.painter().with_clip_rect(cell).text(
+            egui::pos2(cell.left(), center_y),
+            egui::Align2::LEFT_CENTER,
+            format!("{label}: {value}"),
+            regular(12.0),
+            if value == "—" { MUTED } else { TEXT },
+        );
+    }
+    ui.interact(rect, ui.id().with("dns_summary"), egui::Sense::hover())
+        .on_hover_text(
+            "Целевые — DNS-наблюдения выбранного процесса. Домены — уникальные имена, сопоставленные с отображаемыми соединениями. Общее число DNS-событий и потери DNS пока не передаются в GUI.",
+        );
 }
 
 impl App {

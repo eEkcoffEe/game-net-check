@@ -199,7 +199,7 @@ pub(super) fn short_text(value: &str, max_chars: usize) -> String {
 }
 
 pub(super) fn table_cell(row: egui::Rect, column: usize) -> egui::Rect {
-    let edges = [0.0, 0.15, 0.35, 0.55, 0.75, 1.0];
+    let edges = [0.0, 0.13, 0.36, 0.69, 0.79, 1.0];
     egui::Rect::from_min_max(
         egui::pos2(row.left() + row.width() * edges[column], row.top()),
         egui::pos2(row.left() + row.width() * edges[column + 1], row.bottom()),
@@ -222,28 +222,6 @@ pub(super) fn table_text(
         regular(size),
         color,
     );
-}
-
-pub(super) fn table_text_with_tooltip(
-    ui: &mut egui::Ui,
-    row: egui::Rect,
-    column: usize,
-    value: &str,
-    tooltip: &str,
-    color: egui::Color32,
-    size: f32,
-) {
-    let cell = table_cell(row, column);
-    ui.painter().with_clip_rect(cell).text(
-        egui::pos2(cell.left() + 6.0, cell.center().y),
-        egui::Align2::LEFT_CENTER,
-        value,
-        regular(size),
-        color,
-    );
-
-    ui.interact(cell, ui.id().with(column), egui::Sense::hover())
-        .on_hover_text(tooltip);
 }
 
 pub(super) fn row_divider(ui: &egui::Ui, row: egui::Rect) {

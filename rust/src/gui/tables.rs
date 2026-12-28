@@ -189,11 +189,12 @@ pub(super) fn compact_flows_table(
                 };
                 table_text(ui, row, 0, &flow.flow_key.protocol.to_string(), TEXT, 13.0);
                 table_text(ui, row, 1, &flow.flow_key.remote_ip.to_string(), if status_color == RED_TEXT { RED_TEXT } else { TEXT }, 13.0);
-                if domain != "—" && domain != "Неоднозначно" {
-                    table_text_with_tooltip(ui, row, 2, domain, domain, TEXT, 13.0);
-                } else {
-                    table_text(ui, row, 2, domain, TEXT, 13.0);
-                }
+                let domain_color = match domain.as_str() {
+                    "—" => MUTED,
+                    "Неоднозначно" => GOLD,
+                    _ => egui::Color32::from_rgb(0x85, 0xc9, 0xf5),
+                };
+                table_text(ui, row, 2, domain, domain_color, 13.0);
                 table_text(ui, row, 3, &flow.flow_key.remote_port.to_string(), TEXT, 13.0);
                 let cell = table_cell(row, 4);
                 let badge_width = (status_text.chars().count() as f32 * 7.4 + 15.0).min((cell.width() - 8.0).max(1.0));
@@ -201,7 +202,7 @@ pub(super) fn compact_flows_table(
                 ui.painter().rect_filled(badge, egui::CornerRadius::same(9), badge_bg);
                 ui.painter().with_clip_rect(badge).text(badge.center(), egui::Align2::CENTER_CENTER, status_text, bold(12.0), status_color);
                 row_divider(ui, row);
-                response.on_hover_text(format!("PID: {}\nЛокальный порт: {}\nИсходящие: {} пакетов, {} байт\nВходящие: {} пакетов, {} байт\nОтсутствие аномалии не гарантирует исправность соединения.", flow.pid, flow.flow_key.local_port, flow.outbound_packets, flow.outbound_bytes, flow.inbound_packets, flow.inbound_bytes));
+                response.on_hover_text(format!("PID: {}\nДомен: {}\nЛокальный порт: {}\nИсходящие: {} пакетов, {} байт\nВходящие: {} пакетов, {} байт\nОтсутствие аномалии не гарантирует исправность соединения.", flow.pid, domain, flow.flow_key.local_port, flow.outbound_packets, flow.outbound_bytes, flow.inbound_packets, flow.inbound_bytes));
             }
         });
 }

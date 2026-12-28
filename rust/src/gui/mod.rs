@@ -28,7 +28,7 @@ mod theme;
 mod widgets;
 
 use controls::ProcessSearch;
-use panels::{resize_handles, stats_cards, title_bar};
+use panels::{dns_status_bar, resize_handles, stats_cards, title_bar};
 use theme::{BG, install_fonts, install_theme};
 use widgets::{box_rect, draw_panel};
 
@@ -80,8 +80,8 @@ pub fn run() -> Result<(), String> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([768.0, 680.0])
-            .with_min_inner_size([710.0, 620.0])
+            .with_inner_size([768.0, 722.0])
+            .with_min_inner_size([710.0, 662.0])
             .with_decorations(false)
             .with_transparent(true)
             .with_title("GameNetCheck 3.0")
@@ -159,6 +159,17 @@ impl SnapshotView {
         self.flows.sort_by_key(|flow| {
             std::cmp::Reverse(flow.outbound_packets.saturating_add(flow.inbound_packets))
         });
+        // Count distinct, actually matched domain names among displayed flows.
+        // Storage size (DNS records) is not the number of matched domains.
+        self.dns_mapped = self
+            .flows
+            .iter()
+            .filter_map(|flow| match self.domain_map.get(&(flow.pid, flow.flow_key)) {
+                Some(LookupResult::Unique(domain)) => Some(domain.as_str()),
+                _ => None,
+            })
+            .collect::<std::collections::HashSet<_>>()
+            .len() as u64;
         if !self.complete {
             self.tcp_candidates.clear();
             self.udp_candidates.clear();
@@ -302,8 +313,9 @@ impl eframe::App for App {
                 );
                 self.controls(ui, ctx, window, view);
                 stats_cards(ui, window, view);
-                // Эталон 768 × 680. При увеличении окна растёт только таблица.
-                let table_top = window.top() + 272.0;
+                dns_status_bar(ui, window, view, self.running && !self.stopping);
+                // Дополнительная строка DNS не уменьшает высоту таблицы.
+                let table_top = window.top() + 314.0;
                 let candidate_top = window.bottom() - 196.0;
                 let width = window.width() - 24.0;
                 let table = box_rect(
