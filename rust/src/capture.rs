@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use crate::dns_wire::parse_dns_message;
 use crate::interfaces::get_interfaces;
 use crate::network::{Direction, FlowKey, PacketEvent, Protocol};
 
@@ -167,6 +168,33 @@ fn parse_packet(
         },
     );
 
+    // Разбираем DNS для UDP пакетов с портом 53
+    let mut event = event;
+    if protocol == Protocol::Udp && (sport == 53 || dport == 53) {
+        // Извлекаем UDP payload
+        let udp_payload_start = offset + ihl + 8;
+        let udp_payload_end = udp_payload_start + payload_len;
+
+        // Проверяем, что данные доступны (не обрезаны)
+        if udp_payload_end <= data.len() {
+            if let Some(udp_payload) = data.get(udp_payload_start..udp_payload_end) {
+                let dns_result = parse_dns_message(udp_payload);
+                if let Some(dns_msg) = dns_result {
+                    // Проверяем соответствие QR направлению
+                    let direction_matches = match (outgoing, dns_msg.is_response) {
+                        (true, false) => true, // Запрос наружу
+                        (false, true) => true, // Ответ входящий
+                        _ => false,            // Несовпадение
+                    };
+
+                    if direction_matches {
+                        event.dns = Some(dns_msg);
+                    }
+                }
+            }
+        }
+    }
+
     Some(event)
 }
 
@@ -212,7 +240,7 @@ pub fn capture_stoppable(
 
     let mut capture = pcap::Capture::from_device(device.name.as_str())?
         .promisc(false)
-        .snaplen(256)
+        .snaplen(8192)
         .timeout(100)
         .open()?;
 
@@ -322,7 +350,7 @@ pub fn capture_for(local_ip: Ipv4Addr, duration: Duration) -> Result<CaptureStat
             };
 
             println!(
-                "{} direction={} local={}:{} remote={}:{} payload={} original={} capture_time={}us {}",
+                "{} direction={} local={}:{} remote={}:{} payload={} original={} capture_time={}us {} {}",
                 protocol_str,
                 event.direction,
                 event.flow_key.local_ip,
@@ -332,7 +360,12 @@ pub fn capture_for(local_ip: Ipv4Addr, duration: Duration) -> Result<CaptureStat
                 event.payload_size,
                 event.original_size,
                 event.capture_time_us,
-                tcp_flags_str
+                tcp_flags_str,
+                if event.dns.is_some() {
+                    "dns=parsed"
+                } else {
+                    "dns=none"
+                }
             );
 
             *count += 1;
@@ -340,4 +373,189 @@ pub fn capture_for(local_ip: Ipv4Addr, duration: Duration) -> Result<CaptureStat
     };
 
     capture_with_callback(local_ip, duration, callback)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_ethernet_ipv4_udp(
+        local_ip: Ipv4Addr,
+        remote_ip: Ipv4Addr,
+        sport: u16,
+        dport: u16,
+        udp_payload: &[u8],
+    ) -> Vec<u8> {
+        let mut packet = Vec::new();
+        packet.extend_from_slice(&[0xff; 6]);
+        packet.extend_from_slice(&[0x00; 6]);
+        packet.extend_from_slice(&0x0800u16.to_be_bytes());
+
+        let ihl = 20;
+        let udp_len = 8 + udp_payload.len();
+        let total_len = ihl + udp_len;
+        packet.push(0x45);
+        packet.push(0x00);
+        packet.extend_from_slice(&(total_len as u16).to_be_bytes());
+        packet.extend_from_slice(&[0; 4]);
+        packet.push(64);
+        packet.push(17);
+        packet.extend_from_slice(&[0; 2]);
+        packet.extend_from_slice(&local_ip.octets());
+        packet.extend_from_slice(&remote_ip.octets());
+
+        packet.extend_from_slice(&sport.to_be_bytes());
+        packet.extend_from_slice(&dport.to_be_bytes());
+        packet.extend_from_slice(&(udp_len as u16).to_be_bytes());
+        packet.extend_from_slice(&[0; 2]);
+        packet.extend_from_slice(udp_payload);
+
+        packet
+    }
+
+    fn build_dns_query(name: &str) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0x1234u16.to_be_bytes());
+        payload.extend_from_slice(&0x0100u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&0u16.to_be_bytes());
+        payload.extend_from_slice(&0u16.to_be_bytes());
+        payload.extend_from_slice(&0u16.to_be_bytes());
+
+        for label in name.split('.') {
+            payload.push(label.len() as u8);
+            payload.extend_from_slice(label.as_bytes());
+        }
+        payload.push(0);
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+
+        payload
+    }
+    fn build_dns_response(name: &str, ips: &[std::net::Ipv4Addr]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0x1234u16.to_be_bytes());
+        payload.extend_from_slice(&0x8180u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&(ips.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&0u16.to_be_bytes());
+        payload.extend_from_slice(&0u16.to_be_bytes());
+
+        for label in name.split('.') {
+            payload.push(label.len() as u8);
+            payload.extend_from_slice(label.as_bytes());
+        }
+        payload.push(0);
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+
+        for ip in ips {
+            // Правильная структура DNS RR: owner_name (pointer), type, class, ttl, rdlength, rdata
+            payload.extend_from_slice(&[0xC0, 0x0C]); // owner name: pointer to query name
+            payload.extend_from_slice(&1u16.to_be_bytes()); // type: A record
+            payload.extend_from_slice(&1u16.to_be_bytes()); // class: IN
+            payload.extend_from_slice(&300u32.to_be_bytes()); // ttl
+            payload.extend_from_slice(&4u16.to_be_bytes()); // rdlength: 4 bytes for IPv4
+            payload.extend_from_slice(&ip.octets()); // rdata: IPv4 address
+        }
+
+        payload
+    }
+
+    #[test]
+    fn test_dns_query_outbound() {
+        let local_ip = Ipv4Addr::new(192, 168, 1, 100);
+        let remote_ip = Ipv4Addr::new(8, 8, 8, 8);
+        let dns_query = build_dns_query("example.com");
+        let packet = build_ethernet_ipv4_udp(local_ip, remote_ip, 5353, 53, &dns_query);
+
+        let event = parse_packet(&packet, 1, local_ip, packet.len(), 123456).unwrap();
+        assert_eq!(event.flow_key.protocol, Protocol::Udp);
+        assert_eq!(event.direction, Direction::Outbound);
+        assert!(event.dns.is_some());
+        let dns = event.dns.unwrap();
+        assert!(!dns.is_response);
+        assert_eq!(dns.query_name, "example.com");
+    }
+    #[test]
+    fn test_dns_response_inbound() {
+        let local_ip = Ipv4Addr::new(192, 168, 1, 100);
+        let remote_ip = Ipv4Addr::new(8, 8, 8, 8);
+        let ips = [std::net::Ipv4Addr::new(198, 18, 0, 1)];
+        let dns_response = build_dns_response("example.com", &ips);
+        let packet = build_ethernet_ipv4_udp(remote_ip, local_ip, 53, 5353, &dns_response);
+
+        let event = parse_packet(&packet, 1, local_ip, packet.len(), 123456).unwrap();
+        assert_eq!(event.flow_key.protocol, Protocol::Udp);
+        assert_eq!(event.direction, Direction::Inbound);
+        assert!(event.dns.is_some());
+        let dns = event.dns.unwrap();
+        assert!(dns.is_response);
+        assert_eq!(dns.ipv4_addresses.len(), 1);
+        assert_eq!(
+            dns.ipv4_addresses[0],
+            std::net::Ipv4Addr::new(198, 18, 0, 1)
+        );
+    }
+
+    #[test]
+    fn test_truncated_udp_payload() {
+        let local_ip = Ipv4Addr::new(192, 168, 1, 100);
+        let remote_ip = Ipv4Addr::new(8, 8, 8, 8);
+
+        let dns_query = build_dns_query("example.com");
+        let mut packet = build_ethernet_ipv4_udp(local_ip, remote_ip, 5353, 53, &dns_query);
+
+        // Сохраняем оригинальную длину
+        let original_wire_len = packet.len();
+
+        // Обрезаем последние 5 байт DNS payload, оставляя все заголовки целыми
+        packet.truncate(packet.len() - 5);
+
+        // Передаём обрезанный массив и оригинальный wire_len
+        // Парсер отклонит DNS payload, но PacketEvent создастся
+        let event = parse_packet(&packet, 1, local_ip, original_wire_len, 123456).unwrap();
+        assert_eq!(event.flow_key.protocol, Protocol::Udp);
+        assert!(event.dns.is_none());
+    }
+
+    #[test]
+    fn test_invalid_wire_len_rejected() {
+        let local_ip = Ipv4Addr::new(192, 168, 1, 100);
+        let remote_ip = Ipv4Addr::new(8, 8, 8, 8);
+
+        let dns_query = build_dns_query("example.com");
+        let packet = build_ethernet_ipv4_udp(local_ip, remote_ip, 5353, 53, &dns_query);
+
+        // Передаём слишком малый wire_len - парсер должен отклонить
+        let event = parse_packet(&packet, 1, local_ip, 20, 123456);
+        assert!(event.is_none());
+    }
+
+    #[test]
+    fn test_wrong_direction_dns() {
+        let local_ip = Ipv4Addr::new(192, 168, 1, 100);
+        let remote_ip = Ipv4Addr::new(8, 8, 8, 8);
+
+        let ips = [std::net::Ipv4Addr::new(198, 18, 0, 1)];
+        let dns_response = build_dns_response("example.com", &ips);
+        let packet = build_ethernet_ipv4_udp(local_ip, remote_ip, 5353, 53, &dns_response);
+
+        let event = parse_packet(&packet, 1, local_ip, packet.len(), 123456).unwrap();
+        assert_eq!(event.direction, Direction::Outbound);
+        assert!(event.dns.is_none());
+    }
+
+    #[test]
+    fn test_udp_on_different_port() {
+        let local_ip = Ipv4Addr::new(192, 168, 1, 100);
+        let remote_ip = Ipv4Addr::new(8, 8, 8, 8);
+
+        let payload = vec![0x01, 0x02, 0x03, 0x04];
+        let packet = build_ethernet_ipv4_udp(local_ip, remote_ip, 5353, 5353, &payload);
+
+        let event = parse_packet(&packet, 1, local_ip, packet.len(), 123456).unwrap();
+        assert_eq!(event.flow_key.protocol, Protocol::Udp);
+        assert!(event.dns.is_none());
+    }
 }

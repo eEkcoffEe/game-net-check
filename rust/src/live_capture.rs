@@ -212,6 +212,7 @@ mod tests {
             original_size: 1024,
             payload_size: 512,
             tcp_flags: Some(0x10),
+            dns: None,
         };
 
         // Добавляем 6 событий ETW и 4 пакета Npcap

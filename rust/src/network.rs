@@ -105,6 +105,8 @@ pub struct PacketEvent {
     pub original_size: usize,
     pub payload_size: usize,
     pub tcp_flags: Option<u8>,
+    #[serde(skip)]
+    pub dns: Option<crate::dns_wire::DnsMessage>,
 }
 
 impl PacketEvent {
@@ -123,6 +125,7 @@ impl PacketEvent {
             original_size,
             payload_size,
             tcp_flags,
+            dns: None,
         }
     }
 }

@@ -157,7 +157,13 @@ pub fn parse_dns_message(payload: &[u8]) -> Option<DnsMessage> {
 
         if record_type == 5 {
             let mut data_offset = offset;
-            let (target, _) = parse_dns_name(payload, &mut data_offset)?;
+            let (target, _consumed) = parse_dns_name(payload, &mut data_offset)?;
+
+            // Проверяем, что RDATA полностью соответствует RDLENGTH
+            if data_offset - offset != data_len {
+                return None;
+            }
+
             let owner = parse_record_name_at_offset(payload, owner_offset)?;
             cname_targets.push((owner.to_lowercase(), target.to_lowercase()));
         } else if record_type == 1 && data_len == 4 {
@@ -180,6 +186,7 @@ pub fn parse_dns_message(payload: &[u8]) -> Option<DnsMessage> {
     let mut current = query_name.to_lowercase();
     visited.insert(current.clone());
     let mut resolved = current.clone();
+    let mut has_cycle = false;
 
     loop {
         let next = cname_targets
@@ -191,13 +198,23 @@ pub fn parse_dns_message(payload: &[u8]) -> Option<DnsMessage> {
                 current = target.clone();
                 resolved = target;
             }
+            Some(_) => {
+                // Cycle detected
+                has_cycle = true;
+                break;
+            }
             _ => break,
         }
     }
 
-    for (owner, ip) in a_records {
-        if owner == resolved {
-            result.ipv4_addresses.push(ip);
+    // If there's a cycle, don't return any A records
+    if has_cycle {
+        result.ipv4_addresses.clear();
+    } else {
+        for (owner, ip) in a_records {
+            if owner == resolved {
+                result.ipv4_addresses.push(ip);
+            }
         }
     }
 
@@ -808,5 +825,117 @@ mod tests {
         payload.extend_from_slice(&[1, 2]);
 
         assert!(parse_dns_message(&payload).is_none());
+    }
+
+    #[test]
+    fn test_cname_rdata_length_mismatch() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0x1234u16.to_be_bytes());
+        payload.extend_from_slice(&0x8180u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&0u16.to_be_bytes());
+        payload.extend_from_slice(&0u16.to_be_bytes());
+
+        // Question: example.com
+        for label in "example.com".split('.') {
+            payload.push(label.len() as u8);
+            payload.extend_from_slice(label.as_bytes());
+        }
+        payload.push(0);
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+
+        // CNAME: example.com -> target.com (with mismatched RDLENGTH)
+        for label in "example.com".split('.') {
+            payload.push(label.len() as u8);
+            payload.extend_from_slice(label.as_bytes());
+        }
+        payload.push(0);
+        payload.extend_from_slice(&5u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&300u32.to_be_bytes());
+        let mut cname_data = Vec::new();
+        for label in "target.com".split('.') {
+            cname_data.push(label.len() as u8);
+            cname_data.extend_from_slice(label.as_bytes());
+        }
+        cname_data.push(0);
+        // Declare length as 20 but actual is 11
+        payload.extend_from_slice(&20u16.to_be_bytes());
+        payload.extend_from_slice(&cname_data);
+
+        assert!(parse_dns_message(&payload).is_none());
+    }
+
+    #[test]
+    fn test_cname_cycle_with_a_record() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0x1234u16.to_be_bytes());
+        payload.extend_from_slice(&0x8180u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&3u16.to_be_bytes());
+        payload.extend_from_slice(&0u16.to_be_bytes());
+        payload.extend_from_slice(&0u16.to_be_bytes());
+
+        // Question: example.com
+        for label in "example.com".split('.') {
+            payload.push(label.len() as u8);
+            payload.extend_from_slice(label.as_bytes());
+        }
+        payload.push(0);
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+
+        // CNAME: example.com -> loop.com
+        for label in "example.com".split('.') {
+            payload.push(label.len() as u8);
+            payload.extend_from_slice(label.as_bytes());
+        }
+        payload.push(0);
+        payload.extend_from_slice(&5u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&300u32.to_be_bytes());
+        let mut cname_data = Vec::new();
+        for label in "loop.com".split('.') {
+            cname_data.push(label.len() as u8);
+            cname_data.extend_from_slice(label.as_bytes());
+        }
+        cname_data.push(0);
+        payload.extend_from_slice(&(cname_data.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&cname_data);
+
+        // CNAME: loop.com -> example.com (cycle)
+        for label in "loop.com".split('.') {
+            payload.push(label.len() as u8);
+            payload.extend_from_slice(label.as_bytes());
+        }
+        payload.push(0);
+        payload.extend_from_slice(&5u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&300u32.to_be_bytes());
+        let mut cname2_data = Vec::new();
+        for label in "example.com".split('.') {
+            cname2_data.push(label.len() as u8);
+            cname2_data.extend_from_slice(label.as_bytes());
+        }
+        cname2_data.push(0);
+        payload.extend_from_slice(&(cname2_data.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&cname2_data);
+
+        // A: example.com -> 1.2.3.4 (unrelated A record)
+        for label in "example.com".split('.') {
+            payload.push(label.len() as u8);
+            payload.extend_from_slice(label.as_bytes());
+        }
+        payload.push(0);
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&300u32.to_be_bytes());
+        payload.extend_from_slice(&4u16.to_be_bytes());
+        payload.extend_from_slice(&[1, 2, 3, 4]);
+
+        let msg = parse_dns_message(&payload).unwrap();
+        assert_eq!(msg.ipv4_addresses.len(), 0);
     }
 }
