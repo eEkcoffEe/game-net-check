@@ -100,7 +100,7 @@ pub(super) fn run_monitor(
     )?;
 
     println!(
-        "final: complete={} flows={} tcp_candidates={} udp_candidates={} packets={} etw={} known_pid={} unknown_pid={} dropped_etw={} dropped_packets={} late_events={} late_etw={} late_packets={} late_pid_updates={} buffer_full_events={} flow_limit_rejections={} tcp_limit_rejections={} udp_limit_rejections={} watermark_us={:?} max_etw_delay_us={} max_packet_delay_us={} etw_error={} capture_error={}",
+        "final: complete={} flows={} tcp_candidates={} udp_candidates={} packets={} etw={} known_pid={} unknown_pid={} dropped_etw={} dropped_packets={} late_events={} late_etw={} late_packets={} late_pid_updates={} buffer_full_events={} flow_limit_rejections={} tcp_limit_rejections={} udp_limit_rejections={} watermark_us={:?} max_etw_delay_us={} max_packet_delay_us={} etw_error={} capture_error={} dns_target_events={} dns_records={} dropped_dns={} dns_error={}",
         result.snapshot.monitor.complete,
         result.snapshot.monitor.flows.len(),
         result.snapshot.monitor.tcp_candidates.len(),
@@ -124,6 +124,10 @@ pub(super) fn run_monitor(
         result.max_packet_delay_us,
         result.etw_error.as_deref().unwrap_or("-"),
         result.capture_error.as_deref().unwrap_or("-"),
+        result.dns_target_events,
+        result.dns_records,
+        result.dropped_dns,
+        result.dns_error.as_deref().unwrap_or("-"),
     );
     println!("system-level losses: unknown (ETW/Npcap internal buffers are not measured)");
 

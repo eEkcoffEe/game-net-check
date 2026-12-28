@@ -7,6 +7,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::capture::{CaptureStats, capture_stoppable};
 use crate::correlation::CorrelationEvent;
+use crate::dns_eventlog::collect_stoppable;
+use crate::dns_mapping::{DnsMapping, DnsStorage};
 use crate::etw::{EtwCallback, probe_stoppable};
 use crate::flow_stats::FlowStats;
 use crate::monitor_pipeline::{MonitorPipeline, PipelineSnapshot};
@@ -36,6 +38,12 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// главного цикла: не даёт циклу голодать при плотном трафике
 const DRAIN_BATCH_LIMIT: usize = 10_000;
 
+/// Максимум DNS-событий, обрабатываемых за одну итерацию
+const DNS_DRAIN_LIMIT: usize = 256;
+
+/// Ёмкость DNS-очереди
+const DNS_QUEUE_CAPACITY: usize = 1024;
+
 /// Снимок статистики мониторинга, передаваемый callback каждую секунду
 pub struct LiveMonitorSnapshot {
     pub flows: Vec<FlowStats>,
@@ -64,6 +72,10 @@ pub struct LiveMonitorResult {
     pub capture_stats: Option<CaptureStats>,
     pub etw_error: Option<String>,
     pub capture_error: Option<String>,
+    pub dns_target_events: u64,
+    pub dns_records: u64,
+    pub dropped_dns: u64,
+    pub dns_error: Option<String>,
 }
 
 /// Текущее время Unix в микросекундах — общая шкала
@@ -134,6 +146,11 @@ pub fn run_live_monitor(
     let late_packets = Arc::new(AtomicU64::new(0));
     let max_etw_delay_us = Arc::new(AtomicU64::new(0));
     let max_packet_delay_us = Arc::new(AtomicU64::new(0));
+    let dropped_dns = Arc::new(AtomicU64::new(0));
+    let dns_target_events = Arc::new(AtomicU64::new(0));
+    let dns_records = Arc::new(AtomicU64::new(0));
+    let (dns_sender, dns_receiver) =
+        mpsc::sync_channel::<crate::dns_eventlog::DnsObservation>(DNS_QUEUE_CAPACITY);
     let (sender, receiver) = mpsc::sync_channel::<CorrelationEvent>(QUEUE_CAPACITY);
 
     // Сборщик ETW: события через неблокирующий try_send,
@@ -183,8 +200,30 @@ pub fn run_live_monitor(
         .map_err(|error| format!("Npcap error: {error}"))
     });
 
+    // Сборщик DNS: события через неблокирующий try_send,
+    // потери считаются отдельно от ETW и Npcap
+    let dns_sender_for_task = dns_sender.clone();
+    let dns_dropped_for_task = Arc::clone(&dropped_dns);
+    let dns_stop = Arc::clone(&stop);
+    let dns_task = thread::spawn(move || -> Result<(), String> {
+        let dns_sender = dns_sender_for_task;
+        let dns_dropped = dns_dropped_for_task;
+
+        collect_stoppable(&dns_stop, &mut |observation| {
+            if dns_sender.try_send(observation).is_err() {
+                dns_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+        .map_err(|error| format!("DNS error: {error}"))
+    });
+
     // Главный поток не отправляет события
     drop(sender);
+    drop(dns_sender);
+
+    let mut dns_storage = DnsStorage::new();
+    let mut dns_error: Option<String> = None;
+    let mut dns_stream_failed = false;
 
     let mut pipeline = MonitorPipeline::new(
         tracker.pids().clone(),
@@ -212,10 +251,40 @@ pub fn run_live_monitor(
 
         // Преждевременное завершение сборщика: остановить мониторинг,
         // результат считается неполным
-        if etw_task.is_finished() || pcap_task.is_finished() {
+        if etw_task.is_finished() || pcap_task.is_finished() || dns_task.is_finished() {
             collector_early_exit = true;
             stop.store(true, Ordering::Relaxed);
             break;
+        }
+
+        // Обработка DNS-событий из очереди
+        for _ in 0..DNS_DRAIN_LIMIT {
+            match dns_receiver.try_recv() {
+                Ok(observation) => {
+                    dns_target_events.fetch_add(1, Ordering::Relaxed);
+
+                    // Фильтрация по целевым PID
+                    let pid = match observation.client_pid {
+                        Some(pid) if tracker.pids().contains(&pid) => pid,
+                        _ => continue,
+                    };
+
+                    // Создание DnsMapping для каждого IPv4
+                    for ipv4 in &observation.ipv4_addresses {
+                        let mapping = DnsMapping {
+                            pid,
+                            ipv4: *ipv4,
+                            domain: observation.query_name.clone(),
+                            timestamp_us: observation.timestamp_us,
+                        };
+
+                        if dns_storage.record(mapping) {
+                            dns_records.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
         }
 
         // Ограниченная партия: не даёт циклу голодать при плотном трафике
@@ -239,11 +308,19 @@ pub fn run_live_monitor(
             last_tick = Instant::now();
             let now_us = unix_now_us();
 
+            // Очистка устаревших DNS-записей
+            dns_storage.cleanup_expired(now_us);
+
             // Обновление целевых PID; отсутствие целевого
             // процесса не прерывает мониторинг
             match get_processes() {
                 Ok(processes) => {
                     let (added, removed) = tracker.update(&processes);
+
+                    // Удаление DNS-записей для завершённых PID
+                    for pid in &removed {
+                        dns_storage.remove_pid(*pid);
+                    }
 
                     if !added.is_empty() || !removed.is_empty() {
                         match pipeline.push_target_pids(now_us, tracker.pids().clone()) {
@@ -251,9 +328,15 @@ pub fn run_live_monitor(
                             Err(ReorderError::LateEvent) => {
                                 late_pid_updates += 1;
                                 pid_update_rejected = true;
+                                // При ошибке обновления PID очищаем DNS-хранилище
+                                dns_storage.clear();
+                                dns_stream_failed = true;
                             }
                             Err(ReorderError::BufferFull) => {
                                 pid_update_rejected = true;
+                                // При ошибке обновления PID очищаем DNS-хранилище
+                                dns_storage.clear();
+                                dns_stream_failed = true;
                             }
                         }
                     }
@@ -273,6 +356,7 @@ pub fn run_live_monitor(
                 || dropped_packets.load(Ordering::Relaxed) > 0
                 || process_refresh_error
                 || pid_update_rejected
+                || dns_stream_failed
             {
                 snapshot.monitor.complete = false;
                 snapshot.monitor.tcp_candidates.clear();
@@ -308,6 +392,20 @@ pub fn run_live_monitor(
 
     stop.store(true, Ordering::Relaxed);
 
+    // Ожидание завершения всех потоков
+    match dns_task.join() {
+        Ok(result) => {
+            if let Err(error) = result {
+                dns_error = Some(error);
+                dns_storage.clear();
+            }
+        }
+        Err(_) => {
+            dns_error = Some("DNS worker panicked".to_string());
+            dns_storage.clear();
+        }
+    }
+
     // Join обоих потоков и разбор результатов
     match etw_task.join() {
         Ok(result) => {
@@ -341,18 +439,30 @@ pub fn run_live_monitor(
     // делают результат неполным: кандидаты не выдаются как достоверные
     let dropped_etw = dropped_etw.load(Ordering::Relaxed);
     let dropped_packets = dropped_packets.load(Ordering::Relaxed);
+    let dropped_dns = dropped_dns.load(Ordering::Relaxed);
+    let dns_target_events = dns_target_events.load(Ordering::Relaxed);
+    let dns_records = dns_records.load(Ordering::Relaxed);
     let late_etw = late_etw.load(Ordering::Relaxed);
     let late_packets = late_packets.load(Ordering::Relaxed);
     let max_etw_delay_us = max_etw_delay_us.load(Ordering::Relaxed);
     let max_packet_delay_us = max_packet_delay_us.load(Ordering::Relaxed);
 
+    // При ошибке DNS или преждевременном завершении DNS-потока
+    // отключаем DNS-сопоставление
+    if dns_error.is_some() || dns_stream_failed || dropped_dns > 0 {
+        dns_storage.clear();
+    }
+
     if dropped_etw > 0
         || dropped_packets > 0
+        || dropped_dns > 0
         || etw_error.is_some()
         || capture_error.is_some()
         || process_refresh_error
         || pid_update_rejected
         || collector_early_exit
+        || dns_error.is_some()
+        || dns_stream_failed
     {
         snapshot.monitor.complete = false;
         snapshot.monitor.tcp_candidates.clear();
@@ -371,5 +481,9 @@ pub fn run_live_monitor(
         capture_stats,
         etw_error,
         capture_error,
+        dns_target_events,
+        dns_records,
+        dropped_dns,
+        dns_error,
     })
 }

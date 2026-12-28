@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use crate::processes::get_processes;
 use crate::target_pids::TargetPidTracker;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, ERROR_TIMEOUT, FALSE, TRUE,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, FALSE, TRUE, WAIT_FAILED,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::EventLog::{
     EVT_HANDLE, EVT_VARIANT, EVT_VARIANT_TYPE_MASK, EvtClose, EvtCreateRenderContext, EvtNext,
@@ -14,7 +15,7 @@ use windows_sys::Win32::System::EventLog::{
     EvtVarTypeInt16, EvtVarTypeInt32, EvtVarTypeInt64, EvtVarTypeNull, EvtVarTypeString,
     EvtVarTypeUInt16, EvtVarTypeUInt32, EvtVarTypeUInt64,
 };
-use windows_sys::Win32::System::Threading::CreateEventW;
+use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 
 const DNS_LOG_CHANNEL: &str = "Microsoft-Windows-DNS-Client/Operational";
 const DNS_QUERY: &str = "*[System[(EventID=3018 or EventID=3020)]]";
@@ -442,7 +443,22 @@ fn run(
                 last_process_update = Instant::now();
             }
 
-            // Collect a batch of event handles via EvtNext
+            // Wait for signal_event before calling EvtNext (pull-mode subscription).
+            let wait_result = WaitForSingleObject(signal_event, POLL_TIMEOUT_MS);
+            if wait_result == WAIT_TIMEOUT {
+                // No events within timeout; continue the loop.
+                continue;
+            }
+            if wait_result == WAIT_FAILED {
+                evtnext_error = Some(EventLogError(format!(
+                    "WaitForSingleObject failed (error {})",
+                    windows_sys::Win32::Foundation::GetLastError()
+                )));
+                break;
+            }
+
+            // WAIT_OBJECT_0: signal_event is signaled, events are available.
+            // Collect a batch of event handles via EvtNext.
             let mut events: [isize; EVT_NEXT_BATCH as usize] = [0; EVT_NEXT_BATCH as usize];
             let mut returned: u32 = 0;
 
@@ -450,20 +466,16 @@ fn run(
                 subscription,
                 EVT_NEXT_BATCH,
                 events.as_mut_ptr(),
-                POLL_TIMEOUT_MS,
+                0, // timeout: 0 because we already waited for the signal
                 0, // flags
                 &mut returned,
             );
 
             if ok == FALSE {
                 let err = windows_sys::Win32::Foundation::GetLastError();
-                if err == ERROR_TIMEOUT {
-                    // Timeout is expected; continue the loop.
-                    continue;
-                }
                 if err == ERROR_NO_MORE_ITEMS {
-                    // No more events; pause briefly and continue.
-                    std::thread::sleep(Duration::from_millis(50));
+                    // No more events; reset signal and wait again.
+                    ResetEvent(signal_event);
                     continue;
                 }
                 // Any other error: record it, break, then release handles below.
