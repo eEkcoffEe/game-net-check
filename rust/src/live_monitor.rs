@@ -226,7 +226,7 @@ pub fn run_live_monitor(
 
     let mut dns_storage = DnsStorage::new();
     let mut dns_error: Option<String> = None;
-    let mut dns_stream_failed = false;
+    let mut dns_disabled = false;
 
     let mut pipeline = MonitorPipeline::new(
         tracker.pids().clone(),
@@ -252,41 +252,44 @@ pub fn run_live_monitor(
             break;
         }
 
-        // Преждевременное завершение сборщика: остановить мониторинг,
+        // Преждевременное завершение ETW или Npcap сборщика: остановить мониторинг,
         // результат считается неполным
-        if etw_task.is_finished() || pcap_task.is_finished() || dns_task.is_finished() {
+        if etw_task.is_finished() || pcap_task.is_finished() {
             collector_early_exit = true;
             stop.store(true, Ordering::Relaxed);
             break;
         }
 
         // Обработка DNS-событий из очереди
-        for _ in 0..DNS_DRAIN_LIMIT {
-            match dns_receiver.try_recv() {
-                Ok(observation) => {
-                    dns_target_events.fetch_add(1, Ordering::Relaxed);
-
-                    // Фильтрация по целевым PID
-                    let pid = match observation.client_pid {
-                        Some(pid) if tracker.pids().contains(&pid) => pid,
-                        _ => continue,
-                    };
-
-                    // Создание DnsMapping для каждого IPv4
-                    for ipv4 in &observation.ipv4_addresses {
-                        let mapping = DnsMapping {
-                            pid,
-                            ipv4: *ipv4,
-                            domain: observation.query_name.clone(),
-                            timestamp_us: observation.timestamp_us,
+        if !dns_disabled {
+            for _ in 0..DNS_DRAIN_LIMIT {
+                match dns_receiver.try_recv() {
+                    Ok(observation) => {
+                        // Фильтрация по целевым PID
+                        let pid = match observation.client_pid {
+                            Some(pid) if tracker.pids().contains(&pid) => pid,
+                            _ => continue,
                         };
 
-                        if dns_storage.record(mapping) {
-                            dns_records.fetch_add(1, Ordering::Relaxed);
+                        // Увеличиваем счётчик только после успешной проверки PID
+                        dns_target_events.fetch_add(1, Ordering::Relaxed);
+
+                        // Создание DnsMapping для каждого IPv4
+                        for ipv4 in &observation.ipv4_addresses {
+                            let mapping = DnsMapping {
+                                pid,
+                                ipv4: *ipv4,
+                                domain: observation.query_name.clone(),
+                                timestamp_us: observation.timestamp_us,
+                            };
+
+                            if dns_storage.record(mapping) {
+                                dns_records.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     }
+                    Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
                 }
-                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
             }
         }
 
@@ -314,6 +317,12 @@ pub fn run_live_monitor(
             // Очистка устаревших DNS-записей
             dns_storage.cleanup_expired(now_us);
 
+            // Проверка переполнения DNS-очереди
+            if dropped_dns.load(Ordering::Relaxed) > 0 {
+                dns_storage.clear();
+                dns_disabled = true;
+            }
+
             // Обновление целевых PID; отсутствие целевого
             // процесса не прерывает мониторинг
             match get_processes() {
@@ -333,13 +342,13 @@ pub fn run_live_monitor(
                                 pid_update_rejected = true;
                                 // При ошибке обновления PID очищаем DNS-хранилище
                                 dns_storage.clear();
-                                dns_stream_failed = true;
+                                dns_disabled = true;
                             }
                             Err(ReorderError::BufferFull) => {
                                 pid_update_rejected = true;
                                 // При ошибке обновления PID очищаем DNS-хранилище
                                 dns_storage.clear();
-                                dns_stream_failed = true;
+                                dns_disabled = true;
                             }
                         }
                     }
@@ -359,7 +368,6 @@ pub fn run_live_monitor(
                 || dropped_packets.load(Ordering::Relaxed) > 0
                 || process_refresh_error
                 || pid_update_rejected
-                || dns_stream_failed
             {
                 snapshot.monitor.complete = false;
                 snapshot.monitor.tcp_candidates.clear();
@@ -384,7 +392,7 @@ pub fn run_live_monitor(
                     complete: snapshot.monitor.complete,
                     dns_events: dns_target_events.load(Ordering::Relaxed),
                     dns_mapped: dns_storage.len() as u64,
-                    dns_running: !dns_stream_failed,
+                    dns_running: !dns_disabled,
                 });
             }
         }
@@ -404,11 +412,13 @@ pub fn run_live_monitor(
             if let Err(error) = result {
                 dns_error = Some(error);
                 dns_storage.clear();
+                dns_disabled = true;
             }
         }
         Err(_) => {
             dns_error = Some("DNS worker panicked".to_string());
             dns_storage.clear();
+            dns_disabled = true;
         }
     }
 
@@ -453,22 +463,19 @@ pub fn run_live_monitor(
     let max_etw_delay_us = max_etw_delay_us.load(Ordering::Relaxed);
     let max_packet_delay_us = max_packet_delay_us.load(Ordering::Relaxed);
 
-    // При ошибке DNS или преждевременном завершении DNS-потока
+    // При ошибке DNS или переполнении DNS-очереди
     // отключаем DNS-сопоставление
-    if dns_error.is_some() || dns_stream_failed || dropped_dns > 0 {
+    if dns_error.is_some() || dns_disabled || dropped_dns > 0 {
         dns_storage.clear();
     }
 
     if dropped_etw > 0
         || dropped_packets > 0
-        || dropped_dns > 0
         || etw_error.is_some()
         || capture_error.is_some()
         || process_refresh_error
         || pid_update_rejected
         || collector_early_exit
-        || dns_error.is_some()
-        || dns_stream_failed
     {
         snapshot.monitor.complete = false;
         snapshot.monitor.tcp_candidates.clear();
