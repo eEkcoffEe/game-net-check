@@ -1,19 +1,20 @@
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
+use crate::processes::get_processes;
+use crate::target_pids::TargetPidTracker;
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, FALSE, TRUE};
 use windows_sys::Win32::System::EventLog::{
     EVT_HANDLE, EVT_VARIANT, EVT_VARIANT_TYPE_MASK, EvtClose, EvtCreateRenderContext, EvtNext,
     EvtRender, EvtRenderContextValues, EvtRenderEventValues, EvtSubscribe,
-    EvtSubscribeToFutureEvents, EvtVarTypeFileTime, EvtVarTypeHexInt32, EvtVarTypeInt16,
-    EvtVarTypeInt32, EvtVarTypeInt64, EvtVarTypeNull, EvtVarTypeString, EvtVarTypeUInt16,
-    EvtVarTypeUInt32, EvtVarTypeUInt64,
+    EvtSubscribeToFutureEvents, EvtVarTypeByte, EvtVarTypeFileTime, EvtVarTypeHexInt32,
+    EvtVarTypeInt16, EvtVarTypeInt32, EvtVarTypeInt64, EvtVarTypeNull, EvtVarTypeString,
+    EvtVarTypeUInt16, EvtVarTypeUInt32, EvtVarTypeUInt64,
 };
 use windows_sys::Win32::System::Threading::CreateEventW;
 
 const DNS_LOG_CHANNEL: &str = "Microsoft-Windows-DNS-Client/Operational";
 const DNS_QUERY: &str = "*[System[(EventID=3018 or EventID=3020)]]";
-const MAX_DETAIL_PRINT: usize = 10;
 const EVT_NEXT_BATCH: u32 = 16;
 const POLL_TIMEOUT_MS: u32 = 500;
 const FILETIME_1601_TO_UNIX_NANOS: i128 = 11_644_473_600_000_000_000;
@@ -169,6 +170,7 @@ fn variant_i64(value: &EVT_VARIANT) -> Option<i64> {
         t if t == EvtVarTypeHexInt32 as u32 => Some(unsafe { value.Anonymous.UInt32Val as i64 }),
         t if t == EvtVarTypeUInt16 as u32 => Some(unsafe { value.Anonymous.UInt16Val as i64 }),
         t if t == EvtVarTypeInt16 as u32 => Some(unsafe { value.Anonymous.Int16Val as i64 }),
+        t if t == EvtVarTypeByte as u32 => Some(unsafe { value.Anonymous.ByteVal as i64 }),
         _ => None,
     }
 }
@@ -291,7 +293,7 @@ fn print_observation(observation: &DnsObservation) {
     println!();
 }
 
-pub fn probe(duration_secs: u64) -> Result<(), EventLogError> {
+fn run(duration_secs: u64, target_exe: Option<&str>) -> Result<(), EventLogError> {
     if duration_secs == 0 {
         return Err(EventLogError(
             "Duration must be greater than 0 seconds".into(),
@@ -372,10 +374,31 @@ pub fn probe(duration_secs: u64) -> Result<(), EventLogError> {
         let mut parsed_events: u64 = 0;
         let mut parse_errors: u64 = 0;
         let mut printed_details: usize = 0;
+        let max_print = if target_exe.is_some() { 30 } else { 10 };
+        let mut target_events: u64 = 0;
+        let mut no_pid_events: u64 = 0;
+        let mut tracker = target_exe.map(TargetPidTracker::new);
+        let mut last_process_update = Instant::now();
 
         loop {
             if start.elapsed() >= duration {
                 break;
+            }
+
+            // Обновляем PID tracker каждые 500 мс при наличии target_exe
+            if tracker.is_some() && last_process_update.elapsed() >= Duration::from_millis(500) {
+                if let Some(ref mut t) = tracker {
+                    match get_processes() {
+                        Ok(processes) => {
+                            t.update(&processes);
+                        }
+                        Err(_) => {
+                            // При ошибке обновления очищаем список PID
+                            t.update(&[]);
+                        }
+                    }
+                }
+                last_process_update = Instant::now();
             }
 
             // Collect a batch of event handles via EvtNext
@@ -458,14 +481,41 @@ pub fn probe(duration_secs: u64) -> Result<(), EventLogError> {
                     &mut property_count,
                 );
 
-                if render_ok == TRUE && property_count >= 9 {
+                if render_ok == TRUE
+                    && property_count == XPATH_COUNT
+                    && property_count as usize <= buffer.len()
+                    && (property_count as usize * std::mem::size_of::<EVT_VARIANT>())
+                        <= buffer_size as usize
+                {
                     let rendered: &[EVT_VARIANT] = &buffer[..property_count as usize];
                     match build_observation(rendered) {
                         Some(observation) => {
                             parsed_events += 1;
-                            if printed_details < MAX_DETAIL_PRINT {
-                                print_observation(&observation);
-                                printed_details += 1;
+
+                            // Фильтрация по target_exe
+                            if let Some(ref t) = tracker {
+                                match observation.client_pid {
+                                    Some(pid) if t.pids().contains(&pid) => {
+                                        target_events += 1;
+                                        if printed_details < max_print {
+                                            print_observation(&observation);
+                                            printed_details += 1;
+                                        }
+                                    }
+                                    Some(_) => {
+                                        // Не целевой PID - пропускаем вывод, но закрываем handle
+                                    }
+                                    None => {
+                                        no_pid_events += 1;
+                                        // События без ClientPID не выводим при фильтрации
+                                    }
+                                }
+                            } else {
+                                // Прежнее поведение probe() - выводим все события
+                                if printed_details < max_print {
+                                    print_observation(&observation);
+                                    printed_details += 1;
+                                }
                             }
                         }
                         None => {
@@ -501,9 +551,23 @@ pub fn probe(duration_secs: u64) -> Result<(), EventLogError> {
         println!("Successfully parsed events: {}", parsed_events);
         println!("Parse errors: {}", parse_errors);
         println!("Detailed events printed: {}", printed_details);
+        if target_exe.is_some() {
+            println!("Target events (matched PID): {}", target_events);
+            println!("Events without ClientPID: {}", no_pid_events);
+        }
     }
 
     Ok(())
+}
+
+/// Obertka for probe mode - outputs all events
+pub fn probe(duration_secs: u64) -> Result<(), EventLogError> {
+    run(duration_secs, None)
+}
+
+/// Obertka for monitor mode - filters by target_exe
+pub fn monitor(exe: &str, duration_secs: u64) -> Result<(), EventLogError> {
+    run(duration_secs, Some(exe))
 }
 
 #[cfg(test)]
