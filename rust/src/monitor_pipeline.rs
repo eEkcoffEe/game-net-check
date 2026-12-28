@@ -179,6 +179,11 @@ impl MonitorPipeline {
         )
     }
 
+    /// Возвращает ссылку на DNS-кэш для отображения доменов
+    pub fn dns_display_cache(&self) -> &crate::dns_display_cache::DnsDisplayCache {
+        self.core.dns_display_cache()
+    }
+
     /// Завершает мониторинг после остановки сборщиков,
     /// обрабатывая все оставшиеся события.
     ///

@@ -1,4 +1,4 @@
-﻿use std::error::Error;
+use std::error::Error;
 use std::io;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use std::time::Duration;
 use crate::dns_wire::parse_dns_message;
 use crate::interfaces::get_interfaces;
 use crate::network::{Direction, FlowKey, PacketEvent, Protocol};
+use crate::tls_sni::extract_sni_names;
 
 pub struct CaptureStats {
     pub interface_name: String,
@@ -176,21 +177,39 @@ fn parse_packet(
         let udp_payload_end = udp_payload_start + payload_len;
 
         // Проверяем, что данные доступны (не обрезаны)
-        if udp_payload_end <= data.len() {
-            if let Some(udp_payload) = data.get(udp_payload_start..udp_payload_end) {
-                let dns_result = parse_dns_message(udp_payload);
-                if let Some(dns_msg) = dns_result {
-                    // Проверяем соответствие QR направлению
-                    let direction_matches = match (outgoing, dns_msg.is_response) {
-                        (true, false) => true, // Запрос наружу
-                        (false, true) => true, // Ответ входящий
-                        _ => false,            // Несовпадение
-                    };
+        if udp_payload_end <= data.len()
+            && let Some(udp_payload) = data.get(udp_payload_start..udp_payload_end)
+        {
+            let dns_result = parse_dns_message(udp_payload);
+            if let Some(dns_msg) = dns_result {
+                // Проверяем соответствие QR направлению
+                let direction_matches = match (outgoing, dns_msg.is_response) {
+                    (true, false) => true, // Запрос наружу
+                    (false, true) => true, // Ответ входящий
+                    _ => false,            // Несовпадение
+                };
 
-                    if direction_matches {
-                        event.dns = Some(dns_msg);
-                    }
+                if direction_matches {
+                    event.dns = Some(dns_msg);
                 }
+            }
+        }
+    }
+
+    // Извлекаем SNI из TLS ClientHello для исходящих TCP пакетов
+    if protocol == Protocol::Tcp && outgoing {
+        // Извлекаем TCP payload
+        let tcp_len = usize::from(data[offset + ihl + 12] >> 4) * 4;
+        let tcp_payload_start = offset + ihl + tcp_len;
+        let tcp_payload_end = tcp_payload_start + payload_len;
+
+        // Проверяем, что данные доступны (не обрезаны)
+        if tcp_payload_end <= data.len()
+            && let Some(tcp_payload) = data.get(tcp_payload_start..tcp_payload_end)
+        {
+            let sni_names = extract_sni_names(tcp_payload);
+            if let Some(first_name) = sni_names.first() {
+                event.tls_sni = Some(first_name.clone());
             }
         }
     }
@@ -333,8 +352,25 @@ pub fn capture_stoppable(
 pub fn capture_for(local_ip: Ipv4Addr, duration: Duration) -> Result<CaptureStats, Box<dyn Error>> {
     let mut seen_count: std::collections::HashMap<(Protocol, Direction), u32> =
         std::collections::HashMap::new();
+    let mut tcp_outbound_with_payload: u64 = 0;
+    let mut tcp_with_sni: u64 = 0;
+    let mut sni_names: Vec<(String, std::net::Ipv4Addr)> = Vec::new();
 
     let callback = |event: PacketEvent| {
+        // Статистика TCP outbound с payload
+        if event.flow_key.protocol == Protocol::Tcp
+            && event.direction == Direction::Outbound
+            && event.payload_size > 0
+        {
+            tcp_outbound_with_payload += 1;
+        }
+
+        // Статистика и вывод SNI
+        if let Some(ref sni) = event.tls_sni {
+            tcp_with_sni += 1;
+            sni_names.push((sni.clone(), event.flow_key.remote_ip));
+        }
+
         let key = (event.flow_key.protocol, event.direction);
         let count = seen_count.entry(key).or_insert(0);
 
@@ -372,7 +408,22 @@ pub fn capture_for(local_ip: Ipv4Addr, duration: Duration) -> Result<CaptureStat
         }
     };
 
-    capture_with_callback(local_ip, duration, callback)
+    capture_with_callback(local_ip, duration, callback).and_then(|stats| {
+        // Вывод диагностики SNI после захвата
+        println!("\n=== TLS SNI Diagnostics ===");
+        println!(
+            "TCP outbound packets with payload: {}",
+            tcp_outbound_with_payload
+        );
+        println!("Packets with SNI: {}", tcp_with_sni);
+        if !sni_names.is_empty() {
+            println!("Detected SNI names:");
+            for (sni, remote_ip) in sni_names {
+                println!("  {} -> {}", sni, remote_ip);
+            }
+        }
+        Ok(stats)
+    })
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
 mod correlation;
+mod dns_display_cache;
 mod dns_eventlog;
 mod dns_mapping;
 mod dns_trace;
@@ -31,6 +32,7 @@ mod podkop_rules;
 mod processes;
 mod recording;
 mod settings;
+mod tls_sni;
 
 mod cli;
 

@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
 
 use crate::dns_mapping::DnsMapping;
 use crate::dns_wire::DnsMessage;
@@ -13,6 +12,7 @@ const MAX_TRANSACTIONS: usize = 4096;
 
 /// DNS-транзакция: запрос с ожидающим ответом
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 struct DnsTransaction {
     flow_key: FlowKey,
     transaction_id: u16,
@@ -76,11 +76,13 @@ impl DnsTransactionTracker {
         // Требование 2:.cleanup_expired ДО поиска существующей транзакции
         self.cleanup_expired(packet.capture_time_us);
 
-        // Требование 3: Если транзакция уже заблокирована, не перезаписываем
-        if let Some(existing) = self.transactions.get(&key) {
-            if existing.blocked {
-                return;
-            }
+        // Требование 3: Если транзакция уже заблокирована, не перезаписываем,
+        // но продлеваем её блокировку на 10 секунд
+        if let Some(existing) = self.transactions.get_mut(&key)
+            && existing.blocked
+        {
+            existing.timestamp_us = packet.capture_time_us;
+            return;
         }
 
         // Требование 4: Проверяем конфликт существующей транзакции при неизвестном PID
@@ -97,14 +99,13 @@ impl DnsTransactionTracker {
         }
 
         // Требование: Проверяем конфликт существующей транзакции
-        if let Some(existing) = self.transactions.get_mut(&key) {
-            if existing.pid != pid
-                || existing.query_name.to_lowercase() != dns_msg.query_name.to_lowercase()
-            {
-                existing.timestamp_us = packet.capture_time_us;
-                existing.blocked = true;
-                return;
-            }
+        if let Some(existing) = self.transactions.get_mut(&key)
+            && (existing.pid != pid
+                || existing.query_name.to_lowercase() != dns_msg.query_name.to_lowercase())
+        {
+            existing.timestamp_us = packet.capture_time_us;
+            existing.blocked = true;
+            return;
         }
 
         // Требование 5: При переполнении устанавливаем disabled и clear
@@ -196,6 +197,7 @@ impl DnsTransactionTracker {
     }
 
     /// Удаляет самую старую транзакцию при переполнении
+    #[allow(dead_code)]
     fn evict_oldest_transaction(&mut self) {
         if self.transactions.is_empty() {
             return;
@@ -230,7 +232,13 @@ impl DnsTransactionTracker {
         });
     }
 
+    /// Возвращает true, если трекер отключён после переполнения
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
     /// Полная очистка хранилища
+    #[allow(dead_code)]
     pub fn clear(&mut self) {
         self.transactions.clear();
         self.disabled = false;
@@ -241,6 +249,7 @@ impl DnsTransactionTracker {
 mod tests {
     use super::*;
     use crate::network::{Direction, Protocol};
+    use std::net::Ipv4Addr;
 
     fn create_dns_query(name: &str, transaction_id: u16) -> DnsMessage {
         DnsMessage {

@@ -27,7 +27,7 @@ pub enum LookupResult {
 }
 
 /// Хранилище DNS-наблюдений
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DnsStorage {
     records: Vec<DnsMapping>,
     /// Время, до которого поиск заблокирован после переполнения
@@ -163,6 +163,11 @@ impl DnsStorage {
     /// Проверяет, пусто ли хранилище
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
+    }
+
+    /// Возвращает все записи хранилища
+    pub fn lookup_all(&self) -> Vec<DnsMapping> {
+        self.records.clone()
     }
 }
 

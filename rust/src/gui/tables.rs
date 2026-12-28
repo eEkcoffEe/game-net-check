@@ -59,8 +59,7 @@ pub(super) fn compact_flows_table(
         .map(|flow| {
             let key = (flow.pid, flow.flow_key);
             snapshot
-                .map(|view| view.domain_map.get(&key))
-                .flatten()
+                .and_then(|view| view.domain_map.get(&key))
                 .map(|result| match result {
                     crate::dns_mapping::LookupResult::Unique(domain) => domain.clone(),
                     crate::dns_mapping::LookupResult::Ambiguous => "Неоднозначно".to_string(),

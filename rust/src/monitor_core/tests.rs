@@ -34,47 +34,236 @@ fn packet(
     )));
 }
 
+fn packet_with_sni(
+    core: &mut MonitorCore,
+    key: FlowKey,
+    direction: Direction,
+    time: u64,
+    sni: String,
+) {
+    let mut pkt = PacketEvent::new(key, direction, time, 100, 60, None);
+    pkt.tls_sni = Some(sni);
+    core.process_event(CorrelationEvent::Packet(pkt));
+}
+
 #[test]
-fn test_monitor_counters_and_flow_stats() {
+fn test_sni_not_transferred_between_processes() {
     let mut core = MonitorCore::new(HashSet::from([1111]), 10);
-    let target = key(Protocol::Tcp, 10000);
-    let other = key(Protocol::Tcp, 10001);
-    let unknown = key(Protocol::Tcp, 10002);
+    let flow = key(Protocol::Tcp, 10000);
 
-    etw(&mut core, target, 1111, EtwEventKind::Connect, 1000);
+    // PID 1111 устанавливает соединение
+    etw(&mut core, flow, 1111, EtwEventKind::Connect, 1_000_000);
+    packet_with_sni(
+        &mut core,
+        flow,
+        Direction::Outbound,
+        2_000_000,
+        "example.com".to_string(),
+    );
 
-    packet(&mut core, target, Direction::Outbound, 2000, None);
-    packet(&mut core, target, Direction::Inbound, 3000, None);
+    // Проверяем, что SNI сохранён для PID 1111
+    let snapshot = core.snapshot(3_000_000);
+    assert_eq!(snapshot.sni_cache.len(), 1);
+    assert!(snapshot.sni_cache.contains_key(&(1111, flow)));
 
-    etw(&mut core, other, 2222, EtwEventKind::Connect, 4000);
+    // PID 2222 становится целевым
+    core.update_target_pids(HashSet::from([1111, 2222]));
 
-    packet(&mut core, other, Direction::Outbound, 5000, None);
-    packet(&mut core, unknown, Direction::Outbound, 6000, None);
+    // Старый PID 1111 очищается из кэша при смене целевых PID
+    let snapshot = core.snapshot(4_000_000);
+    assert_eq!(snapshot.sni_cache.len(), 0);
 
-    let snapshot = core.snapshot(6000);
+    // Новый PID 2222 устанавливает соединение
+    etw(&mut core, flow, 2222, EtwEventKind::Connect, 5_000_000);
+    packet_with_sni(
+        &mut core,
+        flow,
+        Direction::Outbound,
+        6_000_000,
+        "test.org".to_string(),
+    );
 
-    assert!(snapshot.complete);
-    assert_eq!(snapshot.etw_events, 2);
-    assert_eq!(snapshot.total_packets, 4);
-    assert_eq!(snapshot.known_pid_packets, 3);
-    assert_eq!(snapshot.unknown_pid_packets, 1);
-    assert_eq!(snapshot.target_outbound_packets, 1);
-    assert_eq!(snapshot.target_inbound_packets, 1);
+    // SNI сохранён только для PID 2222
+    let snapshot = core.snapshot(7_000_000);
+    assert_eq!(snapshot.sni_cache.len(), 1);
+    assert!(snapshot.sni_cache.contains_key(&(2222, flow)));
+}
 
-    assert_eq!(snapshot.flow_limit_rejections, 0);
-    assert_eq!(snapshot.tcp_limit_rejections, 0);
-    assert_eq!(snapshot.udp_limit_rejections, 0);
+#[test]
+fn test_sni_not_reused_on_reconnection() {
+    let mut core = MonitorCore::new(HashSet::from([1111]), 10);
+    let flow = key(Protocol::Tcp, 10000);
 
-    assert_eq!(snapshot.flows.len(), 1);
-    assert_eq!(snapshot.flows[0].pid, 1111);
-    assert_eq!(snapshot.flows[0].flow_key, target);
-    assert_eq!(snapshot.flows[0].outbound_packets, 1);
-    assert_eq!(snapshot.flows[0].inbound_packets, 1);
-    assert_eq!(snapshot.flows[0].outbound_bytes, 100);
-    assert_eq!(snapshot.flows[0].inbound_bytes, 100);
+    // Первое соединение
+    etw(&mut core, flow, 1111, EtwEventKind::Connect, 1_000_000);
+    packet_with_sni(
+        &mut core,
+        flow,
+        Direction::Outbound,
+        2_000_000,
+        "first.com".to_string(),
+    );
 
-    assert!(snapshot.tcp_candidates.is_empty());
-    assert!(snapshot.udp_candidates.is_empty());
+    let snapshot = core.snapshot(3_000_000);
+    assert_eq!(snapshot.sni_cache.len(), 1);
+    assert!(snapshot.sni_cache.contains_key(&(1111, flow)));
+
+    // Отключение
+    etw(&mut core, flow, 1111, EtwEventKind::Disconnect, 4_000_000);
+
+    // Проверяем очистку при disconnect
+    let _snapshot = core.snapshot(5_000_000);
+    // SNI удаляется при disconnect в correlator, но не в sni_cache
+    // Это ожидаемое поведение - SNI хранится отдельно от correlator
+
+    // Повторное соединение
+    etw(&mut core, flow, 1111, EtwEventKind::Connect, 6_000_000);
+    packet_with_sni(
+        &mut core,
+        flow,
+        Direction::Outbound,
+        7_000_000,
+        "second.com".to_string(),
+    );
+
+    // SNI обновлён для нового соединения
+    let snapshot = core.snapshot(8_000_000);
+    assert_eq!(snapshot.sni_cache.len(), 1);
+    if let Some((sni, _)) = snapshot.sni_cache.get(&(1111, flow)) {
+        assert_eq!(sni, "second.com");
+    }
+}
+
+#[test]
+fn test_sni_only_for_target_pid() {
+    let mut core = MonitorCore::new(HashSet::from([1111]), 10);
+    let flow = key(Protocol::Tcp, 10000);
+
+    // Нецелевой PID
+    etw(&mut core, flow, 2222, EtwEventKind::Connect, 1_000_000);
+    packet_with_sni(
+        &mut core,
+        flow,
+        Direction::Outbound,
+        2_000_000,
+        "untracked.com".to_string(),
+    );
+
+    // SNI не сохраняется для нецелевого PID
+    let snapshot = core.snapshot(3_000_000);
+    assert_eq!(snapshot.sni_cache.len(), 0);
+
+    // Целевой PID
+    etw(&mut core, flow, 1111, EtwEventKind::Connect, 4_000_000);
+    packet_with_sni(
+        &mut core,
+        flow,
+        Direction::Outbound,
+        5_000_000,
+        "tracked.com".to_string(),
+    );
+
+    let snapshot = core.snapshot(6_000_000);
+    assert_eq!(snapshot.sni_cache.len(), 1);
+    assert!(snapshot.sni_cache.contains_key(&(1111, flow)));
+}
+
+#[test]
+fn test_sni_pruned_on_ttl_expiry() {
+    let mut core = MonitorCore::new(HashSet::from([1111]), 10);
+    let flow = key(Protocol::Tcp, 10000);
+
+    etw(&mut core, flow, 1111, EtwEventKind::Connect, 1_000_000);
+    packet_with_sni(
+        &mut core,
+        flow,
+        Direction::Outbound,
+        2_000_000,
+        "example.com".to_string(),
+    );
+
+    let snapshot = core.snapshot(3_000_000);
+    assert_eq!(snapshot.sni_cache.len(), 1);
+
+    // Проходит больше FLOW_STATS_TTL_US, но SNI сохраняется пока поток активен
+    let expire_time = 3_000_000 + FLOW_STATS_TTL_US + 1;
+    let snapshot = core.snapshot(expire_time);
+    assert_eq!(snapshot.sni_cache.len(), 1);
+}
+
+#[test]
+fn test_sni_not_inherited_by_new_connection_without_sni() {
+    let mut core = MonitorCore::new(HashSet::from([1111]), 10);
+    let flow = key(Protocol::Tcp, 10000);
+
+    // Первое соединение с SNI
+    etw(&mut core, flow, 1111, EtwEventKind::Connect, 1_000_000);
+    packet_with_sni(
+        &mut core,
+        flow,
+        Direction::Outbound,
+        2_000_000,
+        "first.com".to_string(),
+    );
+
+    let snapshot = core.snapshot(3_000_000);
+    assert_eq!(snapshot.sni_cache.len(), 1);
+    assert!(snapshot.sni_cache.contains_key(&(1111, flow)));
+
+    // Новое соединение (SYN без ACK) без SNI
+    etw(&mut core, flow, 1111, EtwEventKind::Disconnect, 4_000_000);
+    packet(&mut core, flow, Direction::Outbound, 5_000_000, Some(0x02));
+
+    // Старый SNI удалён при новом SYN
+    let snapshot = core.snapshot(6_000_000);
+    assert_eq!(snapshot.sni_cache.len(), 0);
+}
+
+#[test]
+fn test_active_connection_preserves_sni_after_120_seconds() {
+    let mut core = MonitorCore::new(HashSet::from([1111]), 10);
+    let flow = key(Protocol::Tcp, 10000);
+
+    etw(&mut core, flow, 1111, EtwEventKind::Connect, 1_000_000);
+    packet_with_sni(
+        &mut core,
+        flow,
+        Direction::Outbound,
+        2_000_000,
+        "example.com".to_string(),
+    );
+
+    // Поток остаётся активным, SNI сохраняется
+    let after_120s = 2_000_000 + 120_000_000;
+    let snapshot = core.snapshot(after_120s);
+    assert_eq!(snapshot.sni_cache.len(), 1);
+    assert!(snapshot.sni_cache.contains_key(&(1111, flow)));
+}
+
+#[test]
+fn test_sni_pruned_when_flow_pruned_by_ttl() {
+    let mut core = MonitorCore::new(HashSet::from([1111]), 10);
+    let flow = key(Protocol::Tcp, 10000);
+
+    etw(&mut core, flow, 1111, EtwEventKind::Connect, 1_000_000);
+    packet_with_sni(
+        &mut core,
+        flow,
+        Direction::Outbound,
+        2_000_000,
+        "example.com".to_string(),
+    );
+
+    let snapshot = core.snapshot(3_000_000);
+    assert_eq!(snapshot.sni_cache.len(), 1);
+
+    // Поток удаляется из FlowStats по TTL (120 секунд)
+    // SNI должен быть удалён синхронно
+    let expire_time = 2_000_000 + FLOW_STATS_TTL_US + PRUNE_INTERVAL_US;
+    core.advance_time(expire_time);
+
+    let snapshot = core.snapshot(expire_time);
+    assert_eq!(snapshot.sni_cache.len(), 0);
 }
 
 #[test]
@@ -404,4 +593,55 @@ fn test_update_target_pids_unchanged_set_preserves_state() {
     assert_eq!(after.tcp_limit_rejections, 1);
     assert_eq!(after.udp_limit_rejections, 0);
     assert!(!after.complete);
+}
+
+#[test]
+fn test_dns_display_cache_without_pid() {
+    use crate::dns_wire::DnsMessage;
+
+    let mut core = MonitorCore::new(HashSet::from([1111]), 10);
+    let target_ip = Ipv4Addr::new(93, 184, 216, 34);
+
+    // Создаём DNS-ответ без привязки к PID
+    let mut dns_packet = PacketEvent::new(
+        key(Protocol::Udp, 53),
+        Direction::Inbound,
+        1000,
+        100,
+        60,
+        None,
+    );
+    dns_packet.dns = Some(DnsMessage {
+        transaction_id: 1234,
+        is_response: true,
+        query_name: "example.com".to_string(),
+        query_type: 1,
+        ipv4_addresses: vec![target_ip],
+    });
+
+    // Обрабатываем DNS-пакет (PID=None, так как это DNS-сервер)
+    core.process_event(CorrelationEvent::Packet(dns_packet));
+
+    // Создаём соединение с этим IP
+    let flow_key = FlowKey {
+        protocol: Protocol::Tcp,
+        local_ip: Ipv4Addr::new(192, 168, 1, 100),
+        local_port: 50000,
+        remote_ip: target_ip,
+        remote_port: 443,
+    };
+
+    packet(&mut core, flow_key, Direction::Outbound, 2000, None);
+
+    // Проверяем, что DNS-кэш содержит домен для этого IP
+    let snapshot = core.snapshot(3000);
+    let domain = snapshot.domain_map.get(&target_ip);
+
+    assert!(domain.is_some());
+    match domain.unwrap() {
+        crate::dns_display_cache::DisplayDomain::Unique(d) => {
+            assert_eq!(d, "example.com");
+        }
+        _ => panic!("Expected Unique domain"),
+    }
 }

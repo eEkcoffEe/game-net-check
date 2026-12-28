@@ -332,18 +332,11 @@ pub(super) fn dns_status_bar(
         bold(12.0),
         color,
     );
-    let received = snapshot.map_or_else(
-        || "—".to_owned(),
-        |view| view.dns_counts.received.to_string(),
-    );
-    let dropped = snapshot.map_or_else(|| "—".to_owned(), |view| view.dropped_dns.to_string());
-    let target = snapshot.map_or_else(|| "—".to_owned(), |view| view.dns_events.to_string());
     let domains = snapshot.map_or_else(|| "—".to_owned(), |view| view.dns_mapped.to_string());
+    let dropped = snapshot.map_or_else(|| "—".to_owned(), |view| view.dropped_dns.to_string());
     let fields = [
-        (0.25, 0.44, "Получено", received),
-        (0.44, 0.65, "Целевые", target),
-        (0.65, 0.83, "Домены", domains),
-        (0.83, 1.00, "Потери", dropped),
+        (0.40, 0.70, "Домены", domains),
+        (0.70, 1.00, "Потери", dropped),
     ];
     for (start, end, label, value) in fields {
         let cell = box_rect(
@@ -362,12 +355,7 @@ pub(super) fn dns_status_bar(
     }
     let tooltip = if let Some(view) = snapshot {
         format!(
-            "DNS Client Operational (3008 / 3018 / 3020)\nПолучено: {}\nРазобрано: {}\nОшибки разбора: {}\nЦелевые события: {}\nПринято привязок IPv4: {}\nУникальные домены: {}\nПотери очереди DNS: {}\nОшибка коллектора: {}",
-            view.dns_counts.received,
-            view.dns_counts.parsed,
-            view.dns_counts.parse_errors,
-            view.dns_events,
-            view.dns_records,
+            "Методы определения: DNS и TLS SNI\nУникальные домены: {}\nПотери DNS: {}\nОшибка коллектора: {}",
             view.dns_mapped,
             view.dropped_dns,
             view.dns_error.as_deref().unwrap_or("—"),

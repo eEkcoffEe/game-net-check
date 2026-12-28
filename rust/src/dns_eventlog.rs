@@ -42,6 +42,14 @@ pub struct DnsCounts {
     pub received: u64,
     pub parsed: u64,
     pub parse_errors: u64,
+    pub storage_count: u64,
+    pub tracker_disabled: bool,
+    pub npcap_requests: u64,
+    pub npcap_responses: u64,
+    pub requests_with_pid: u64,
+    pub target_requests: u64,
+    pub target_responses: u64,
+    pub successful_mappings: u64,
 }
 
 #[derive(Default)]
@@ -49,6 +57,8 @@ pub struct DnsCollectorStats {
     received: AtomicU64,
     parsed: AtomicU64,
     parse_errors: AtomicU64,
+    storage_count: AtomicU64,
+    tracker_disabled: AtomicBool,
 }
 
 impl DnsCollectorStats {
@@ -57,6 +67,14 @@ impl DnsCollectorStats {
             received: self.received.load(Ordering::Relaxed),
             parsed: self.parsed.load(Ordering::Relaxed),
             parse_errors: self.parse_errors.load(Ordering::Relaxed),
+            storage_count: self.storage_count.load(Ordering::Relaxed),
+            tracker_disabled: self.tracker_disabled.load(Ordering::Relaxed),
+            npcap_requests: 0,
+            npcap_responses: 0,
+            requests_with_pid: 0,
+            target_requests: 0,
+            target_responses: 0,
+            successful_mappings: 0,
         }
     }
 }
@@ -443,10 +461,10 @@ fn run(
         } else {
             target_exe.map(TargetPidTracker::new)
         };
-        if let Some(ref mut tracker) = tracker {
-            if let Ok(processes) = get_processes() {
-                tracker.update(&processes);
-            }
+        if let Some(ref mut tracker) = tracker
+            && let Ok(processes) = get_processes()
+        {
+            tracker.update(&processes);
         }
         let mut last_process_update = Instant::now();
 

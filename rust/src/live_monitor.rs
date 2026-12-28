@@ -158,28 +158,100 @@ fn record_dns_observation(
     }
 }
 
-/// Сопоставляем только подтверждённые PID, IP и время последнего
-/// исходящего пакета. Сохраняем неоднозначность, не подбираем домен по IP.
+/// Сопоставляем подтверждённые PID, IP и время последнего исходящего пакета.
+/// Объединяет DNS-данные из Event Log, Npcap и DNS-кэша для отображения.
+/// SNI из TLS имеет приоритет над DNS-кэшем.
 fn matched_domains(
-    storage: &DnsStorage,
+    event_log_storage: &DnsStorage,
+    npcap_mappings: &[DnsMapping],
+    dns_cache: &crate::dns_display_cache::DnsDisplayCache,
+    sni_cache: &std::collections::HashMap<(u32, FlowKey), (String, u64)>,
     flows: &[FlowStats],
     now_us: u64,
 ) -> std::collections::HashMap<(u32, FlowKey), LookupResult> {
     let mut domains = std::collections::HashMap::new();
-    if storage.is_empty() {
-        return domains;
-    }
+
     for flow in flows {
         if let Some(last_outbound) = flow.last_outbound_us
             && now_us.saturating_sub(last_outbound) <= FLOW_STATS_TTL_US
         {
-            let result = storage.lookup(flow.pid, flow.flow_key.remote_ip, last_outbound);
+            // Приоритет: SNI из TLS
+            if let Some((sni_name, _)) = sni_cache.get(&(flow.pid, flow.flow_key)) {
+                domains.insert(
+                    (flow.pid, flow.flow_key),
+                    LookupResult::Unique(sni_name.clone()),
+                );
+                continue;
+            }
+
+            // Ищем в Event Log
+            let event_log_result =
+                event_log_storage.lookup(flow.pid, flow.flow_key.remote_ip, last_outbound);
+
+            // Ищем в Npcap
+            let mut npcap_domains = Vec::new();
+            for mapping in npcap_mappings {
+                if mapping.pid == flow.pid
+                    && mapping.ipv4 == flow.flow_key.remote_ip
+                    && mapping.timestamp_us <= last_outbound
+                    && last_outbound.saturating_sub(mapping.timestamp_us) <= 60_000_000
+                {
+                    npcap_domains.push(mapping.domain.clone());
+                }
+            }
+            npcap_domains.sort();
+            npcap_domains.dedup();
+            let npcap_result = match npcap_domains.len() {
+                0 => LookupResult::Unknown,
+                1 => LookupResult::Unique(npcap_domains.into_iter().next().unwrap()),
+                _ => LookupResult::Ambiguous,
+            };
+
+            // Объединяем результаты Event Log и Npcap
+            let mut result = match (event_log_result, npcap_result) {
+                (LookupResult::Unknown, LookupResult::Unknown) => LookupResult::Unknown,
+                (LookupResult::Unique(d1), LookupResult::Unknown)
+                | (LookupResult::Unknown, LookupResult::Unique(d1)) => LookupResult::Unique(d1),
+                (LookupResult::Unique(d1), LookupResult::Unique(d2)) => {
+                    if d1 == d2 {
+                        LookupResult::Unique(d1)
+                    } else {
+                        LookupResult::Ambiguous
+                    }
+                }
+                _ => LookupResult::Ambiguous,
+            };
+
+            // Если нет результата из Event Log/Npcap, используем DNS-кэш для отображения
+            if matches!(result, LookupResult::Unknown) {
+                if let Some(display_domain) =
+                    dns_cache_lookup(&dns_cache, flow.flow_key.remote_ip, now_us)
+                {
+                    result = display_domain;
+                }
+            }
+
             if !matches!(result, LookupResult::Unknown) {
                 domains.insert((flow.pid, flow.flow_key), result);
             }
         }
     }
     domains
+}
+
+/// Преобразует DisplayDomain из DNS-кэша в LookupResult
+fn dns_cache_lookup(
+    cache: &crate::dns_display_cache::DnsDisplayCache,
+    ip: std::net::Ipv4Addr,
+    now_us: u64,
+) -> Option<LookupResult> {
+    use crate::dns_display_cache::DisplayDomain;
+
+    match cache.lookup(ip, now_us) {
+        DisplayDomain::Unique(domain) => Some(LookupResult::Unique(domain)),
+        DisplayDomain::Ambiguous => Some(LookupResult::Ambiguous),
+        DisplayDomain::Unknown => None,
+    }
 }
 
 /// Непрерывный мониторинг: параллельные сборщики ETW и Npcap
@@ -448,7 +520,14 @@ pub fn run_live_monitor(
                 let mut pids: Vec<u32> = tracker.pids().iter().copied().collect();
                 pids.sort_unstable();
 
-                let domain_map = matched_domains(&dns_storage, &snapshot.monitor.flows, now_us);
+                let domain_map = matched_domains(
+                    &dns_storage,
+                    &snapshot.monitor.dns_mappings,
+                    pipeline.dns_display_cache(),
+                    &snapshot.monitor.sni_cache,
+                    &snapshot.monitor.flows,
+                    now_us,
+                );
 
                 on_stats(&LiveMonitorSnapshot {
                     flows: snapshot.monitor.flows.clone(),
@@ -467,7 +546,19 @@ pub fn run_live_monitor(
                     dns_mapped: dns_storage.len() as u64,
                     dns_records: dns_records.load(Ordering::Relaxed),
                     dns_running: !dns_disabled,
-                    dns_counts: dns_stats.counts(),
+                    dns_counts: DnsCounts {
+                        received: dns_stats.counts().received,
+                        parsed: dns_stats.counts().parsed,
+                        parse_errors: dns_stats.counts().parse_errors,
+                        storage_count: dns_storage.len() as u64,
+                        tracker_disabled: dns_disabled,
+                        npcap_requests: snapshot.monitor.dns_npcap_requests,
+                        npcap_responses: snapshot.monitor.dns_npcap_responses,
+                        requests_with_pid: snapshot.monitor.dns_requests_with_pid,
+                        target_requests: snapshot.monitor.dns_target_requests,
+                        target_responses: snapshot.monitor.dns_target_responses,
+                        successful_mappings: snapshot.monitor.dns_successful_mappings,
+                    },
                     dropped_dns: dropped_dns.load(Ordering::Relaxed),
                     dns_error: dns_error.clone(),
                 });
@@ -539,6 +630,8 @@ pub fn run_live_monitor(
         &late_packets,
     );
 
+    // Получаем DNS-кэш до завершения pipeline
+    let dns_display_cache = pipeline.dns_display_cache().clone();
     let mut snapshot = pipeline.finish(unix_now_us());
 
     // Потери событий, ошибки сборщиков и неполные обновления PID
@@ -575,7 +668,30 @@ pub fn run_live_monitor(
         snapshot.monitor.udp_candidates.clear();
     }
 
-    let domain_map = matched_domains(&dns_storage, &snapshot.monitor.flows, unix_now_us());
+    let domain_map = matched_domains(
+        &dns_storage,
+        &snapshot.monitor.dns_mappings,
+        &dns_display_cache,
+        &snapshot.monitor.sni_cache,
+        &snapshot.monitor.flows,
+        unix_now_us(),
+    );
+
+    // Извлекаем DNS-счётчики до перемещения snapshot
+    let final_dns_counts = DnsCounts {
+        received: dns_stats.counts().received,
+        parsed: dns_stats.counts().parsed,
+        parse_errors: dns_stats.counts().parse_errors,
+        storage_count: dns_storage.len() as u64,
+        tracker_disabled: dns_disabled,
+        npcap_requests: snapshot.monitor.dns_npcap_requests,
+        npcap_responses: snapshot.monitor.dns_npcap_responses,
+        requests_with_pid: snapshot.monitor.dns_requests_with_pid,
+        target_requests: snapshot.monitor.dns_target_requests,
+        target_responses: snapshot.monitor.dns_target_responses,
+        successful_mappings: snapshot.monitor.dns_successful_mappings,
+    };
+
     Ok(LiveMonitorResult {
         snapshot,
         dropped_etw,
@@ -592,7 +708,7 @@ pub fn run_live_monitor(
         dns_records,
         dropped_dns,
         dns_error,
-        dns_counts: dns_stats.counts(),
+        dns_counts: final_dns_counts,
         domain_map,
     })
 }
@@ -681,17 +797,54 @@ mod dns_tests {
             last_outbound_us: Some(999_999),
             last_inbound_us: None,
         };
-        assert!(matched_domains(&storage, &[flow.clone()], 2_000_000).is_empty());
+        let empty_cache = crate::dns_display_cache::DnsDisplayCache::new();
+        let empty_sni_cache = std::collections::HashMap::new();
+        assert!(
+            matched_domains(
+                &storage,
+                &[],
+                &empty_cache,
+                &empty_sni_cache,
+                &[flow.clone()],
+                2_000_000
+            )
+            .is_empty()
+        );
         flow.last_outbound_us = Some(1_000_001);
         assert_eq!(
-            matched_domains(&storage, &[flow.clone()], 2_000_000).get(&(42, key)),
+            matched_domains(
+                &storage,
+                &[],
+                &empty_cache,
+                &empty_sni_cache,
+                &[flow.clone()],
+                2_000_000
+            )
+            .get(&(42, key)),
             Some(&LookupResult::Unique("example.com".to_string())),
         );
         assert!(
-            matched_domains(&storage, &[flow.clone()], 1_000_001 + FLOW_STATS_TTL_US + 1,)
-                .is_empty()
+            matched_domains(
+                &storage,
+                &[],
+                &empty_cache,
+                &empty_sni_cache,
+                &[flow.clone()],
+                1_000_001 + FLOW_STATS_TTL_US + 1,
+            )
+            .is_empty()
         );
         flow.last_outbound_us = None;
-        assert!(matched_domains(&storage, &[flow], 2_000_000).is_empty());
+        assert!(
+            matched_domains(
+                &storage,
+                &[],
+                &empty_cache,
+                &empty_sni_cache,
+                &[flow],
+                2_000_000
+            )
+            .is_empty()
+        );
     }
 }

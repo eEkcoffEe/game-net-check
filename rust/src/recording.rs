@@ -73,6 +73,7 @@ mod tests {
                     payload_size: 512,
                     tcp_flags: None,
                     dns: None,
+                    tls_sni: None,
                 }],
                 dropped_etw: 7,
                 dropped_packets: 3,
