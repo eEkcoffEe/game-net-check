@@ -1,4 +1,5 @@
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::processes::get_processes;
@@ -302,8 +303,14 @@ fn print_observation(observation: &DnsObservation) {
     println!();
 }
 
-fn run(duration_secs: u64, target_exe: Option<&str>) -> Result<(), EventLogError> {
-    if duration_secs == 0 {
+fn run(
+    duration_secs: u64,
+    target_exe: Option<&str>,
+    stop: &AtomicBool,
+    mut on_observation: Option<&mut dyn FnMut(DnsObservation)>,
+) -> Result<(), EventLogError> {
+    let background_mode = on_observation.is_some();
+    if !background_mode && duration_secs == 0 {
         return Err(EventLogError(
             "Duration must be greater than 0 seconds".into(),
         ));
@@ -371,14 +378,23 @@ fn run(duration_secs: u64, target_exe: Option<&str>) -> Result<(), EventLogError
             )));
         }
 
-        println!("DNS Event Log probe started");
-        println!("Channel: {}", DNS_LOG_CHANNEL);
-        println!("Query: {}", DNS_QUERY);
-        println!("Duration: {} seconds", duration_secs);
-        println!();
+        if background_mode {
+            // No startup banner in background mode.
+        } else {
+            println!("DNS Event Log probe started");
+            println!("Channel: {}", DNS_LOG_CHANNEL);
+            println!("Query: {}", DNS_QUERY);
+            println!("Duration: {} seconds", duration_secs);
+            println!();
+        }
 
         let start = Instant::now();
-        let duration = Duration::from_secs(duration_secs);
+        let duration = if background_mode {
+            // In background mode, ignore duration_secs.
+            Duration::MAX
+        } else {
+            Duration::from_secs(duration_secs)
+        };
         let mut total_events: u64 = 0;
         let mut parsed_events: u64 = 0;
         let mut parse_errors: u64 = 0;
@@ -386,11 +402,18 @@ fn run(duration_secs: u64, target_exe: Option<&str>) -> Result<(), EventLogError
         let max_print = if target_exe.is_some() { 30 } else { 10 };
         let mut target_events: u64 = 0;
         let mut no_pid_events: u64 = 0;
-        let mut tracker = target_exe.map(TargetPidTracker::new);
+        let mut tracker = if background_mode {
+            None
+        } else {
+            target_exe.map(TargetPidTracker::new)
+        };
         let mut last_process_update = Instant::now();
 
         loop {
-            if start.elapsed() >= duration {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if !background_mode && start.elapsed() >= duration {
                 break;
             }
 
@@ -501,29 +524,43 @@ fn run(duration_secs: u64, target_exe: Option<&str>) -> Result<(), EventLogError
                         Some(observation) => {
                             parsed_events += 1;
 
-                            // Фильтрация по target_exe
-                            if let Some(ref t) = tracker {
-                                match observation.client_pid {
-                                    Some(pid) if t.pids().contains(&pid) => {
-                                        target_events += 1;
-                                        if printed_details < max_print {
-                                            print_observation(&observation);
-                                            printed_details += 1;
-                                        }
-                                    }
-                                    Some(_) => {
-                                        // Не целевой PID - пропускаем вывод, но закрываем handle
-                                    }
-                                    None => {
-                                        no_pid_events += 1;
-                                        // События без ClientPID не выводим при фильтрации
+                            // В фоновом режиме передаём observation в callback
+                            // при ClientPID, status == 0, query_type == 1, непустом ipv4_addresses
+                            if background_mode {
+                                let should_call = observation.client_pid.is_some()
+                                    && observation.status == Some(0)
+                                    && observation.query_type == 1
+                                    && !observation.ipv4_addresses.is_empty();
+                                if should_call {
+                                    if let Some(ref mut cb) = on_observation {
+                                        cb(observation);
                                     }
                                 }
                             } else {
-                                // Прежнее поведение probe() - выводим все события
-                                if printed_details < max_print {
-                                    print_observation(&observation);
-                                    printed_details += 1;
+                                // Фильтрация по target_exe
+                                if let Some(ref t) = tracker {
+                                    match observation.client_pid {
+                                        Some(pid) if t.pids().contains(&pid) => {
+                                            target_events += 1;
+                                            if printed_details < max_print {
+                                                print_observation(&observation);
+                                                printed_details += 1;
+                                            }
+                                        }
+                                        Some(_) => {
+                                            // Не целевой PID - пропускаем вывод, но закрываем handle
+                                        }
+                                        None => {
+                                            no_pid_events += 1;
+                                            // События без ClientPID не выводим при фильтрации
+                                        }
+                                    }
+                                } else {
+                                    // Прежнее поведение probe() - выводим все события
+                                    if printed_details < max_print {
+                                        print_observation(&observation);
+                                        printed_details += 1;
+                                    }
                                 }
                             }
                         }
@@ -555,14 +592,16 @@ fn run(duration_secs: u64, target_exe: Option<&str>) -> Result<(), EventLogError
         // Close the signal event handle
         CloseHandle(signal_event);
 
-        println!("=== DNS Event Log Probe Results ===");
-        println!("Total events received: {}", total_events);
-        println!("Successfully parsed events: {}", parsed_events);
-        println!("Parse errors: {}", parse_errors);
-        println!("Detailed events printed: {}", printed_details);
-        if target_exe.is_some() {
-            println!("Target events (matched PID): {}", target_events);
-            println!("Events without ClientPID: {}", no_pid_events);
+        if !background_mode {
+            println!("=== DNS Event Log Probe Results ===");
+            println!("Total events received: {}", total_events);
+            println!("Successfully parsed events: {}", parsed_events);
+            println!("Parse errors: {}", parse_errors);
+            println!("Detailed events printed: {}", printed_details);
+            if target_exe.is_some() {
+                println!("Target events (matched PID): {}", target_events);
+                println!("Events without ClientPID: {}", no_pid_events);
+            }
         }
     }
 
@@ -571,12 +610,23 @@ fn run(duration_secs: u64, target_exe: Option<&str>) -> Result<(), EventLogError
 
 /// Obertka for probe mode - outputs all events
 pub fn probe(duration_secs: u64) -> Result<(), EventLogError> {
-    run(duration_secs, None)
+    let stop = AtomicBool::new(false);
+    run(duration_secs, None, &stop, None)
 }
 
 /// Obertka for monitor mode - filters by target_exe
 pub fn monitor(exe: &str, duration_secs: u64) -> Result<(), EventLogError> {
-    run(duration_secs, Some(exe))
+    let stop = AtomicBool::new(false);
+    run(duration_secs, Some(exe), &stop, None)
+}
+
+/// Фоновый режим работы DNS-коллектора.
+/// Работает до сигнала остановки, передаёт наблюдения в callback.
+pub fn collect_stoppable(
+    stop: &AtomicBool,
+    on_observation: &mut dyn FnMut(DnsObservation),
+) -> Result<(), EventLogError> {
+    run(0, None, stop, Some(on_observation))
 }
 
 #[cfg(test)]
@@ -670,5 +720,15 @@ mod tests {
     #[test]
     fn test_duration_validation() {
         assert!(probe(0).is_err());
+    }
+
+    #[test]
+    fn test_collect_stoppable_immediate_stop() {
+        let stop = AtomicBool::new(true);
+        let mut callback = |_obs: DnsObservation| {
+            panic!("Should not be called");
+        };
+        // Immediate stop should return Ok() without calling callback
+        assert!(collect_stoppable(&stop, &mut callback).is_ok());
     }
 }
