@@ -4,7 +4,9 @@ use std::time::{Duration, Instant};
 
 use crate::processes::get_processes;
 use crate::target_pids::TargetPidTracker;
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, FALSE, TRUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, ERROR_TIMEOUT, FALSE, TRUE,
+};
 use windows_sys::Win32::System::EventLog::{
     EVT_HANDLE, EVT_VARIANT, EVT_VARIANT_TYPE_MASK, EvtClose, EvtCreateRenderContext, EvtNext,
     EvtRender, EvtRenderContextValues, EvtRenderEventValues, EvtSubscribe,
@@ -316,6 +318,11 @@ fn run(
         ));
     }
 
+    // Early return before creating any Windows handles.
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+
     let channel_wide: Vec<u16> = DNS_LOG_CHANNEL
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -328,6 +335,8 @@ fn run(
         .map(|s| s.encode_utf16().chain(std::iter::once(0)).collect())
         .collect();
     let xpath_ptrs: Vec<*const u16> = xpath_wide.iter().map(|v| v.as_ptr()).collect();
+
+    let mut evtnext_error: Option<EventLogError> = None;
 
     unsafe {
         // Create a manual-reset event for synchronous subscription mode.
@@ -448,13 +457,18 @@ fn run(
 
             if ok == FALSE {
                 let err = windows_sys::Win32::Foundation::GetLastError();
-                // ERROR_CALL_NOT_IMPLEMENTED or timeout — treat as no events
-                if err == ERROR_INSUFFICIENT_BUFFER {
-                    // Buffer too small, shouldn't happen with fixed batch
-                    eprintln!("EvtNext buffer error");
+                if err == ERROR_TIMEOUT {
+                    // Timeout is expected; continue the loop.
+                    continue;
                 }
-                // On timeout, just continue the loop
-                continue;
+                if err == ERROR_NO_MORE_ITEMS {
+                    // No more events; pause briefly and continue.
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                // Any other error: record it, break, then release handles below.
+                evtnext_error = Some(EventLogError(format!("EvtNext failed (error {})", err)));
+                break;
             }
 
             for event_handle in events.iter().take(returned as usize) {
@@ -486,7 +500,7 @@ fn run(
                     || buffer_size == 0
                 {
                     parse_errors += 1;
-                    if parse_errors <= 3 {
+                    if !background_mode && parse_errors <= 3 {
                         eprintln!(
                             "EvtRender size query failed (error {})",
                             windows_sys::Win32::Foundation::GetLastError()
@@ -566,14 +580,14 @@ fn run(
                         }
                         None => {
                             parse_errors += 1;
-                            if parse_errors <= 3 {
+                            if !background_mode && parse_errors <= 3 {
                                 eprintln!("DNS event parse error: missing fields");
                             }
                         }
                     }
                 } else {
                     parse_errors += 1;
-                    if parse_errors <= 3 {
+                    if !background_mode && parse_errors <= 3 {
                         eprintln!(
                             "EvtRender failed (error {})",
                             windows_sys::Win32::Foundation::GetLastError()
@@ -605,7 +619,10 @@ fn run(
         }
     }
 
-    Ok(())
+    match evtnext_error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// Obertka for probe mode - outputs all events
