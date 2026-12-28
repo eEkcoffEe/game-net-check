@@ -209,7 +209,10 @@ fn build_observation(values: &[EVT_VARIANT]) -> Option<DnsObservation> {
     // Индекс 1: Event/System/Version
     let event_version = values.get(1).and_then(variant_u32).unwrap_or(0);
     // Индекс 2: Event/System/TimeCreated/@SystemTime (FileTime)
-    let timestamp = variant_u64(&values[2]).and_then(format_filetime_opt)?;
+    let timestamp = values
+        .get(2)
+        .and_then(variant_u64)
+        .and_then(format_filetime_opt)?;
     // Индекс 3: Event/EventData/Data[@Name='ClientPID']
     let client_pid = values.get(3).and_then(variant_u32);
     // Индекс 4: Event/EventData/Data[@Name='QueryName']
@@ -412,7 +415,8 @@ pub fn probe(duration_secs: u64) -> Result<(), EventLogError> {
                 let mut property_count: u32 = 0;
 
                 // Первый вызов: buffer = NULL, получаем bufferused (необходимый размер).
-                EvtRender(
+                // Проверяем ERROR_INSUFFICIENT_BUFFER; не требуем property_count > 0.
+                let first_result = EvtRender(
                     render_context,
                     *event_handle,
                     EvtRenderEventValues,
@@ -422,7 +426,10 @@ pub fn probe(duration_secs: u64) -> Result<(), EventLogError> {
                     &mut property_count,
                 );
 
-                if buffer_size == 0 || property_count == 0 {
+                if first_result != FALSE
+                    || windows_sys::Win32::Foundation::GetLastError() != ERROR_INSUFFICIENT_BUFFER
+                    || buffer_size == 0
+                {
                     parse_errors += 1;
                     if parse_errors <= 3 {
                         eprintln!(
@@ -436,8 +443,10 @@ pub fn probe(duration_secs: u64) -> Result<(), EventLogError> {
 
                 // Выделяем буфер с учётом выравнивания EVT_VARIANT.
                 let alignment = std::mem::align_of::<EVT_VARIANT>();
+                let element_size = std::mem::size_of::<EVT_VARIANT>();
                 let aligned_size = (buffer_size as usize + alignment - 1) & !(alignment - 1);
-                let mut buffer: Vec<u8> = vec![0u8; aligned_size];
+                let element_count = aligned_size.div_ceil(element_size);
+                let mut buffer: Vec<EVT_VARIANT> = vec![EVT_VARIANT::default(); element_count];
 
                 let render_ok = EvtRender(
                     render_context,
@@ -445,15 +454,12 @@ pub fn probe(duration_secs: u64) -> Result<(), EventLogError> {
                     EvtRenderEventValues,
                     aligned_size as u32,
                     buffer.as_mut_ptr() as *mut std::ffi::c_void,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
+                    &mut buffer_size,
+                    &mut property_count,
                 );
 
-                if render_ok == TRUE && property_count > 0 {
-                    let rendered: &[EVT_VARIANT] = std::slice::from_raw_parts(
-                        buffer.as_ptr() as *const EVT_VARIANT,
-                        property_count as usize,
-                    );
+                if render_ok == TRUE && property_count >= 9 {
+                    let rendered: &[EVT_VARIANT] = &buffer[..property_count as usize];
                     match build_observation(rendered) {
                         Some(observation) => {
                             parsed_events += 1;
