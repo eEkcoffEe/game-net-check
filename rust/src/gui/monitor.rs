@@ -94,9 +94,14 @@ impl App {
                                 .as_ref()
                                 .map(|view| view.target_pids.clone())
                                 .unwrap_or_default();
+                            let domain_map = slot
+                                .as_ref()
+                                .map(|view| view.domain_map.clone())
+                                .unwrap_or_default();
                             let monitor = result.snapshot.monitor;
                             let mut view = SnapshotView {
                                 flows: monitor.flows,
+                                domain_map,
                                 target_pids,
                                 tcp_candidates: monitor.tcp_candidates,
                                 udp_candidates: monitor.udp_candidates,

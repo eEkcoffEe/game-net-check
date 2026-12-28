@@ -5,6 +5,7 @@ use std::thread::JoinHandle;
 
 use eframe::egui;
 
+use crate::dns_mapping::LookupResult;
 use crate::flow_stats::FlowStats;
 use crate::git_repository::GitSyncState;
 use crate::live_monitor::LiveMonitorSnapshot;
@@ -38,6 +39,7 @@ const ROW_HEIGHT: f32 = 38.0;
 enum SortColumn {
     Protocol,
     RemoteIp,
+    Domain,
     Port,
     Status,
 }
@@ -114,6 +116,7 @@ pub fn run() -> Result<(), String> {
 #[derive(Clone)]
 struct SnapshotView {
     flows: Vec<FlowStats>,
+    domain_map: std::collections::HashMap<(u32, FlowKey), LookupResult>,
     target_pids: Vec<u32>,
     tcp_candidates: Vec<TcpCandidate>,
     udp_candidates: Vec<UdpCandidate>,
@@ -133,6 +136,7 @@ impl SnapshotView {
     fn from_snapshot(snapshot: &LiveMonitorSnapshot) -> Self {
         let mut view = Self {
             flows: snapshot.flows.clone(),
+            domain_map: snapshot.domain_map.clone(),
             target_pids: snapshot.target_pids.clone(),
             tcp_candidates: snapshot.tcp_candidates.clone(),
             udp_candidates: snapshot.udp_candidates.clone(),

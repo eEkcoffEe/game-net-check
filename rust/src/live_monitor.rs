@@ -8,11 +8,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::capture::{CaptureStats, capture_stoppable};
 use crate::correlation::CorrelationEvent;
 use crate::dns_eventlog::collect_stoppable;
-use crate::dns_mapping::{DnsMapping, DnsStorage};
+use crate::dns_mapping::{DnsMapping, DnsStorage, LookupResult};
 use crate::etw::{EtwCallback, probe_stoppable};
-use crate::flow_stats::FlowStats;
+use crate::flow_stats::{FLOW_STATS_TTL_US, FlowStats};
 use crate::monitor_pipeline::{MonitorPipeline, PipelineSnapshot};
-use crate::network::{EtwEvent, PacketEvent};
+use crate::network::{EtwEvent, FlowKey, PacketEvent};
 use crate::processes::get_processes;
 use crate::reorder::ReorderError;
 use crate::target_pids::TargetPidTracker;
@@ -47,6 +47,7 @@ const DNS_QUEUE_CAPACITY: usize = 1024;
 /// Снимок статистики мониторинга, передаваемый callback каждую секунду
 pub struct LiveMonitorSnapshot {
     pub flows: Vec<FlowStats>,
+    pub domain_map: std::collections::HashMap<(u32, FlowKey), LookupResult>,
     pub target_pids: Vec<u32>,
     pub tcp_candidates: Vec<TcpCandidate>,
     pub udp_candidates: Vec<UdpCandidate>,
@@ -314,8 +315,8 @@ pub fn run_live_monitor(
             last_tick = Instant::now();
             let now_us = unix_now_us();
 
-            // Очистка устаревших DNS-записей
-            dns_storage.cleanup_expired(now_us);
+            // Очистка устаревших DNS-записей для исторических событий
+            dns_storage.cleanup_expired(now_us.saturating_sub(FLOW_STATS_TTL_US));
 
             // Проверка переполнения DNS-очереди
             if dropped_dns.load(Ordering::Relaxed) > 0 {
@@ -378,8 +379,26 @@ pub fn run_live_monitor(
                 let mut pids: Vec<u32> = tracker.pids().iter().copied().collect();
                 pids.sort_unstable();
 
+                // Вычисляем DNS-домены для каждого потока
+                let mut domain_map = std::collections::HashMap::new();
+                if !dns_disabled {
+                    for flow in &snapshot.monitor.flows {
+                        if let Some(last_outbound) = flow.last_outbound_us {
+                            let result = dns_storage.lookup(
+                                flow.pid,
+                                flow.flow_key.remote_ip,
+                                last_outbound,
+                            );
+                            if !matches!(result, LookupResult::Unknown) {
+                                domain_map.insert((flow.pid, flow.flow_key), result);
+                            }
+                        }
+                    }
+                }
+
                 on_stats(&LiveMonitorSnapshot {
                     flows: snapshot.monitor.flows.clone(),
+                    domain_map,
                     target_pids: pids,
                     tcp_candidates: snapshot.monitor.tcp_candidates.clone(),
                     udp_candidates: snapshot.monitor.udp_candidates.clone(),

@@ -53,12 +53,30 @@ pub(super) fn compact_flows_table(
         })
         .collect();
 
+    // Определяем домен для каждого потока
+    let flow_domains: Vec<String> = flows
+        .iter()
+        .map(|flow| {
+            let key = (flow.pid, flow.flow_key);
+            snapshot
+                .map(|view| view.domain_map.get(&key))
+                .flatten()
+                .map(|result| match result {
+                    crate::dns_mapping::LookupResult::Unique(domain) => domain.clone(),
+                    crate::dns_mapping::LookupResult::Ambiguous => "Неоднозначно".to_string(),
+                    crate::dns_mapping::LookupResult::Unknown => "—".to_string(),
+                })
+                .unwrap_or_else(|| "—".to_string())
+        })
+        .collect();
+
     // Создаём индексированный вектор для сортировки
-    let mut indexed_flows: Vec<(usize, &FlowStats, FlowStatus)> = flows
+    let mut indexed_flows: Vec<(usize, &FlowStats, FlowStatus, String)> = flows
         .iter()
         .enumerate()
         .zip(flow_statuses.iter().copied())
-        .map(|((idx, flow), status)| (idx, flow, status))
+        .zip(flow_domains.iter().cloned())
+        .map(|(((idx, flow), status), domain)| (idx, flow, status, domain))
         .collect();
 
     // Сортировка
@@ -75,6 +93,7 @@ pub(super) fn compact_flows_table(
                 let ip_b = b.1.flow_key.remote_ip;
                 ip_a.octets().cmp(&ip_b.octets())
             }
+            SortColumn::Domain => a.3.cmp(&b.3),
             SortColumn::Port => a.1.flow_key.remote_port.cmp(&b.1.flow_key.remote_port),
             SortColumn::Status => {
                 // Аномалии первыми: Problem < Warning < Ok < Incomplete
@@ -98,10 +117,11 @@ pub(super) fn compact_flows_table(
     let header = box_rect(rect.left() + 2.0, rect.top(), width, 42.0);
 
     // Кликабельные заголовки с индикатором сортировки
-    let headers = ["Протокол", "Удалённый IP", "Порт", "Статус"];
+    let headers = ["Протокол", "Удалённый IP", "Домен", "Порт", "Статус"];
     let columns = [
         SortColumn::Protocol,
         SortColumn::RemoteIp,
+        SortColumn::Domain,
         SortColumn::Port,
         SortColumn::Status,
     ];
@@ -158,7 +178,7 @@ pub(super) fn compact_flows_table(
                 paint_text(ui, row.center(), egui::Align2::CENTER_CENTER, if running { "Ожидание сетевых данных…" } else { "Нет данных" }, regular(13.0), MUTED);
                 return;
             }
-            for (_, flow, status) in &indexed_flows[range] {
+            for (_, flow, status, domain) in &indexed_flows[range] {
                 let (row, response) = ui.allocate_exact_size(egui::vec2(width, ROW_HEIGHT), egui::Sense::hover());
                 if response.hovered() { ui.painter().rect_filled(row, egui::CornerRadius::same(0), PANEL); }
                 let (status_text, status_color, badge_bg) = match status {
@@ -169,8 +189,13 @@ pub(super) fn compact_flows_table(
                 };
                 table_text(ui, row, 0, &flow.flow_key.protocol.to_string(), TEXT, 13.0);
                 table_text(ui, row, 1, &flow.flow_key.remote_ip.to_string(), if status_color == RED_TEXT { RED_TEXT } else { TEXT }, 13.0);
-                table_text(ui, row, 2, &flow.flow_key.remote_port.to_string(), TEXT, 13.0);
-                let cell = table_cell(row, 3);
+                if domain != "—" && domain != "Неоднозначно" {
+                    table_text_with_tooltip(ui, row, 2, domain, domain, TEXT, 13.0);
+                } else {
+                    table_text(ui, row, 2, domain, TEXT, 13.0);
+                }
+                table_text(ui, row, 3, &flow.flow_key.remote_port.to_string(), TEXT, 13.0);
+                let cell = table_cell(row, 4);
                 let badge_width = (status_text.chars().count() as f32 * 7.4 + 15.0).min((cell.width() - 8.0).max(1.0));
                 let badge = egui::Rect::from_min_size(egui::pos2(cell.left() + 5.0, cell.center().y - 10.0), egui::vec2(badge_width, 20.0));
                 ui.painter().rect_filled(badge, egui::CornerRadius::same(9), badge_bg);
