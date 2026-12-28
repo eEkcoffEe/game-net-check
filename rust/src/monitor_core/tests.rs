@@ -1,4 +1,5 @@
 use super::*;
+use crate::flow_stats::FLOW_STATS_TTL_US;
 use crate::network::{EtwEvent, EtwEventKind, FlowKey, PacketEvent, Protocol};
 use std::net::Ipv4Addr;
 
@@ -69,9 +70,10 @@ fn test_sni_not_transferred_between_processes() {
     // PID 2222 становится целевым
     core.update_target_pids(HashSet::from([1111, 2222]));
 
-    // Старый PID 1111 очищается из кэша при смене целевых PID
+    // SNI для PID 1111 сохраняется, так как он не был удалён из целевых
     let snapshot = core.snapshot(4_000_000);
-    assert_eq!(snapshot.sni_cache.len(), 0);
+    assert_eq!(snapshot.sni_cache.len(), 1);
+    assert!(snapshot.sni_cache.contains_key(&(1111, flow)));
 
     // Новый PID 2222 устанавливает соединение
     etw(&mut core, flow, 2222, EtwEventKind::Connect, 5_000_000);
@@ -83,9 +85,10 @@ fn test_sni_not_transferred_between_processes() {
         "test.org".to_string(),
     );
 
-    // SNI сохранён только для PID 2222
+    // SNI сохранены для обоих PID
     let snapshot = core.snapshot(7_000_000);
-    assert_eq!(snapshot.sni_cache.len(), 1);
+    assert_eq!(snapshot.sni_cache.len(), 2);
+    assert!(snapshot.sni_cache.contains_key(&(1111, flow)));
     assert!(snapshot.sni_cache.contains_key(&(2222, flow)));
 }
 

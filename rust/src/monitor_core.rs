@@ -1,6 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::fs::OpenOptions;
-use std::io::Write;
 
 use crate::correlation::{CorrelationEvent, Correlator};
 use crate::dns_display_cache::DnsDisplayCache;
@@ -70,7 +68,6 @@ pub struct MonitorCore {
     dns_target_requests: u64,
     dns_target_responses: u64,
     dns_successful_mappings: u64,
-    dns_debug_packets_logged: usize,
 }
 
 impl MonitorCore {
@@ -101,7 +98,6 @@ impl MonitorCore {
             dns_target_requests: 0,
             dns_target_responses: 0,
             dns_successful_mappings: 0,
-            dns_debug_packets_logged: 0,
         }
     }
 
@@ -130,9 +126,12 @@ impl MonitorCore {
             self.udp.remove_pid(*pid);
             self.dns_tracker.remove_pid(*pid);
             self.dns_storage.remove_pid(*pid);
-            // Удаляем SNI записи для удалённых PID
+        }
+
+        // Удаляем SNI записи только для удалённых PID
+        for pid in &removed {
             self.sni_cache
-                .retain(|(cached_pid, _), _| cached_pid == pid);
+                .retain(|(cached_pid, _), _| cached_pid != pid);
         }
 
         self.target_pids = new_pids;
@@ -224,47 +223,6 @@ impl MonitorCore {
         // DNS-обработка: передаём целевой PID, остальные - None
         let dns_pid = pid.filter(|p| self.target_pids.contains(p));
         let mappings = self.dns_tracker.observe(&packet, dns_pid);
-
-        // Временная диагностика для первых 40 DNS-пакетов
-        if (packet.flow_key.remote_port == 53 || packet.flow_key.local_port == 53)
-            && self.dns_debug_packets_logged < 40
-        {
-            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(
-                std::env::var("TEMP").unwrap_or_else(|_| ".".to_string()) + "\\gnc-dns-debug.txt",
-            ) {
-                let protocol = match packet.flow_key.protocol {
-                    crate::network::Protocol::Tcp => "TCP",
-                    crate::network::Protocol::Udp => "UDP",
-                };
-                let direction = match packet.direction {
-                    Direction::Inbound => "Inbound",
-                    Direction::Outbound => "Outbound",
-                };
-                let pid_str = pid.map_or("None".to_string(), |p| p.to_string());
-                let dns_str = match &packet.dns {
-                    Some(dns) => format!(
-                        "Some(tx_id={}, name={}, type={}, ipv4={:?})",
-                        dns.transaction_id, dns.query_name, dns.query_type, dns.ipv4_addresses
-                    ),
-                    None => "None".to_string(),
-                };
-                let mappings_count = mappings.len();
-
-                writeln!(
-                    file,
-                    "[{}] {} {} PID={} FlowKey={} packet.dns={} mappings_after={}",
-                    self.dns_debug_packets_logged + 1,
-                    protocol,
-                    direction,
-                    pid_str,
-                    packet.flow_key,
-                    dns_str,
-                    mappings_count
-                )
-                .ok();
-            }
-            self.dns_debug_packets_logged += 1;
-        }
 
         // Подсчёт DNS-событий
         if packet.flow_key.remote_port == 53 || packet.flow_key.local_port == 53 {
