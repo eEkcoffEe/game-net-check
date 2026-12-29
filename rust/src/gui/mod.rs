@@ -235,6 +235,8 @@ struct App {
     git_checking: bool,
     git_sync_state: GitSyncState,
     git_syncing: bool,
+    git_sync_rx: Option<std::sync::mpsc::Receiver<(u64, Result<GitSyncState, anyhow::Error>)>>,
+    git_sync_generation: u64,
     icon_texture: Option<egui::TextureHandle>,
     // Состояние публикации в Git
     publish_preview: Option<crate::git_publish::PublishPreview>,
@@ -273,6 +275,8 @@ impl App {
             git_checking: false,
             git_sync_state: GitSyncState::new(),
             git_syncing: false,
+            git_sync_rx: None,
+            git_sync_generation: 0,
             icon_texture: None,
             publish_preview: None,
             publish_result_rx: None,
@@ -285,6 +289,13 @@ impl App {
             Ok(settings) => {
                 app.git_settings = settings;
                 app.git_settings_loaded = true;
+                // Автоматически запускаем синхронизацию при загрузке настроек, если параметры заполнены
+                if !app.git_settings.repo_url.trim().is_empty()
+                    && !app.git_settings.branch.trim().is_empty()
+                    && !app.git_settings.subnets_file.trim().is_empty()
+                {
+                    app.start_git_sync();
+                }
             }
             Err(error) => {
                 app.git_check_message = Some((error, false));
@@ -301,6 +312,7 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_worker(ctx);
+        self.poll_git_sync();
         self.poll_publish_result();
         let snapshot = self.current_snapshot();
         let view = snapshot.as_deref();
@@ -344,6 +356,97 @@ impl eframe::App for App {
         self.export_dialog(ctx);
         self.git_settings_window(ctx);
         self.publish_preview_window(ctx);
+    }
+}
+
+impl App {
+    /// Запускает фоновую синхронизацию Git-репозитория.
+    /// Возвращает true если синхронизация запущена, false если уже идёт или параметры не заполнены.
+    pub(super) fn start_git_sync(&mut self) -> bool {
+        // Не запускаем новую синхронизацию во время публикации или предпросмотра
+        if self.publish_in_progress || self.publish_preview.is_some() {
+            return false;
+        }
+        // Не запускаем, если уже идёт синхронизация
+        if self.git_sync_rx.is_some() || self.git_syncing {
+            return false;
+        }
+        // Проверяем обязательные параметры
+        let url = self.git_settings.repo_url.trim().to_string();
+        let branch = self.git_settings.branch.trim().to_string();
+        let subnets_file = self.git_settings.subnets_file.trim().to_string();
+        let domains_file = self.git_settings.domains_file.trim().to_string();
+
+        if url.is_empty() || branch.is_empty() || subnets_file.is_empty() {
+            return false;
+        }
+
+        // Увеличиваем generation для отслеживания устаревших результатов
+        self.git_sync_generation += 1;
+        let generation = self.git_sync_generation;
+
+        self.git_syncing = true;
+        self.git_check_message = None;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result =
+                crate::git_repository::sync_repository(&url, &branch, &subnets_file, &domains_file);
+            let _ = tx.send((generation, result));
+        });
+
+        self.git_sync_rx = Some(rx);
+        true
+    }
+
+    /// Опрашивает результаты фоновой синхронизации через try_recv().
+    /// Возвращает true если результат получен и обработан.
+    pub(super) fn poll_git_sync(&mut self) -> bool {
+        let Some(rx) = &self.git_sync_rx else {
+            return false;
+        };
+
+        match rx.try_recv() {
+            Ok((generation, result)) => {
+                // Отклоняем результат, если generation устарел (была изменена конфигурация)
+                if generation != self.git_sync_generation {
+                    self.git_sync_rx = None;
+                    self.git_syncing = false;
+                    return true;
+                }
+
+                match result {
+                    Ok(state) => {
+                        self.git_sync_state = state;
+                    }
+                    Err(error) => {
+                        self.git_sync_state.status =
+                            crate::git_repository::SyncStatus::Error(error.to_string());
+                    }
+                }
+                self.git_sync_rx = None;
+                self.git_syncing = false;
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.git_sync_rx = None;
+                self.git_syncing = false;
+                self.git_sync_state.status =
+                    crate::git_repository::SyncStatus::Error("Синхронизация прервана".to_string());
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    /// Сбрасывает состояние синхронизации при изменении настроек.
+    /// Инкрементирует generation, чтобы отклонить результаты старой конфигурации.
+    pub(super) fn reset_git_sync_on_settings_change(&mut self) {
+        self.git_sync_generation += 1;
+        self.git_sync_rx = None;
+        self.git_syncing = false;
+        // Сбрасываем статус в NotSynced, так как настройки изменились
+        self.git_sync_state.status = crate::git_repository::SyncStatus::NotSynced;
     }
 }
 

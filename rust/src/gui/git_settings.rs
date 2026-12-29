@@ -1,6 +1,6 @@
 use eframe::egui;
 
-use crate::git_repository::{GitSyncState, SyncStatus, sync_repository};
+use crate::git_repository::SyncStatus;
 use crate::settings::{check_git_connection, save_settings};
 
 use super::App;
@@ -13,7 +13,8 @@ impl App {
         }
         let mut check_result: Option<Result<String, String>> = None;
         let mut save_result: Option<Result<(), String>> = None;
-        let mut sync_result: Option<Result<GitSyncState, String>> = None;
+        let mut sync_triggered = false;
+        let mut save_succeeded = false;
         egui::Window::new("Настройки Git")
             .open(&mut self.show_git_settings)
             .collapsible(false)
@@ -79,30 +80,8 @@ impl App {
                         egui::Button::new("🔄 Обновить").min_size(egui::vec2(112.0, 30.0)),
                     );
                     if sync_button.clicked() {
-                        // Результат синхронизации отображается только в одном блоке.
                         self.git_check_message = None;
-                        self.git_syncing = true;
-                        let settings = self.git_settings.clone();
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        std::thread::spawn(move || {
-                            let result = sync_repository(
-                                &settings.repo_url,
-                                &settings.branch,
-                                &settings.subnets_file,
-                                &settings.domains_file,
-                            )
-                            .map_err(|e| e.to_string());
-                            let _ = tx.send(result);
-                        });
-                        match rx.recv_timeout(std::time::Duration::from_secs(60)) {
-                            Ok(result) => {
-                                sync_result = Some(result);
-                            }
-                            Err(_) => {
-                                sync_result =
-                                    Some(Err("Таймаут синхронизации (60 секунд)".to_string()));
-                            }
-                        }
+                        sync_triggered = true;
                     }
                     // Занимаем остаток строки: синяя кнопка всегда справа.
                     ui.allocate_ui_with_layout(
@@ -128,22 +107,20 @@ impl App {
                         Err(message) => (message, false),
                     });
                 }
-                if let Some(result) = sync_result {
-                    self.git_syncing = false;
-                    match result {
-                        Ok(state) => {
-                            self.git_sync_state = state;
-                        }
-                        Err(message) => {
-                            self.git_sync_state.status = SyncStatus::Error(message.clone());
-                        }
-                    }
+                if sync_triggered {
+                    self.git_syncing = true;
                 }
                 if let Some(result) = save_result {
-                    self.git_check_message = Some(match result {
-                        Ok(()) => ("Настройки сохранены".to_string(), true),
-                        Err(message) => (message, false),
-                    });
+                    match result {
+                        Ok(()) => {
+                            self.git_check_message =
+                                Some(("Настройки сохранены".to_string(), true));
+                            save_succeeded = true;
+                        }
+                        Err(message) => {
+                            self.git_check_message = Some((message, false));
+                        }
+                    }
                 }
                 if let Some((msg, success)) = &self.git_check_message {
                     ui.colored_label(if *success { GREEN } else { RED_TEXT }, msg);
@@ -185,6 +162,17 @@ impl App {
                     }
                 }
             });
+
+        // Вызываем start_git_sync после закрытия замыкания, чтобы избежать конфликта заимствований
+        if sync_triggered {
+            self.start_git_sync();
+        }
+
+        // Если настройки были сохранены успешно, сбрасываем старый результат и запускаем новую синхронизацию
+        if save_succeeded {
+            self.reset_git_sync_on_settings_change();
+            self.start_git_sync();
+        }
     }
 }
 
