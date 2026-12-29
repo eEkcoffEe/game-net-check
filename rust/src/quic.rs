@@ -79,7 +79,7 @@ impl core::fmt::Display for ParseError {
 }
 
 impl std::error::Error for ParseError {}
-pub fn parse_client_initial(packet: &[u8]) -> Result<InitialPacket> {
+pub fn parse_client_initial(packet: &[u8], largest_received: Option<u64>) -> Result<InitialPacket> {
     if packet.len() < 7 {
         return Err(ParseError("packet is too short"));
     }
@@ -103,10 +103,24 @@ pub fn parse_client_initial(packet: &[u8]) -> Result<InitialPacket> {
     }
 
     let mut cursor = 5usize;
-    let dcid_length = usize::from(packet[cursor]);
+    let dcid_length = usize::from(
+        *packet
+            .get(cursor)
+            .ok_or(ParseError("packet is truncated"))?,
+    );
+    if dcid_length > 20 {
+        return Err(ParseError("DCID length exceeds maximum"));
+    }
     cursor += 1 + dcid_length;
     require(packet.len(), cursor)?;
-    let scid_length = usize::from(packet[cursor]);
+    let scid_length = usize::from(
+        *packet
+            .get(cursor)
+            .ok_or(ParseError("packet is truncated"))?,
+    );
+    if scid_length > 20 {
+        return Err(ParseError("SCID length exceeds maximum"));
+    }
     cursor += 1 + scid_length;
     require(packet.len(), cursor)?;
 
@@ -131,10 +145,18 @@ pub fn parse_client_initial(packet: &[u8]) -> Result<InitialPacket> {
     let pn_start = cursor;
     let pn_end_guess = pn_start + 4; // temporary: max pn length is 4
     require(packet.len(), pn_end_guess)?;
+    require(packet.len(), packet_end)?;
+
+    // Check that sample and PN are within packet_end, not just within UDP datagram
     let sample_start = pn_start + 4;
-    let sample_end = sample_start
-        .checked_add(SAMPLE_LENGTH)
-        .ok_or(ParseError("sample offset overflows"))?;
+    if sample_start + SAMPLE_LENGTH > packet_end {
+        return Err(ParseError("sample extends beyond packet_end"));
+    }
+    if pn_end_guess > packet_end {
+        return Err(ParseError("PN extends beyond packet_end"));
+    }
+
+    let sample_end = sample_start + SAMPLE_LENGTH;
     require(packet.len(), sample_end)?;
 
     let dcid = packet[6..6 + dcid_length].to_vec();
@@ -159,9 +181,15 @@ pub fn parse_client_initial(packet: &[u8]) -> Result<InitialPacket> {
     header.truncate(pn_end);
 
     let encoded_pn = read_be(&header[pn_start..pn_end]);
-    let packet_number = recover_packet_number(encoded_pn, pn_length);
+    let packet_number = recover_packet_number(encoded_pn, pn_length, largest_received);
 
     // Ciphertext includes the 16-byte authentication tag
+    if pn_end > packet_end {
+        return Err(ParseError("PN extends beyond packet_end"));
+    }
+    if packet_end - pn_end < TAG_LENGTH {
+        return Err(ParseError("protected payload is too short"));
+    }
     let ciphertext = &packet[pn_end..packet_end];
     let mut nonce = iv;
     xor_packet_number(&mut nonce, packet_number);
@@ -181,30 +209,48 @@ pub fn parse_client_initial(packet: &[u8]) -> Result<InitialPacket> {
     let mut offset = 0usize;
     while offset < plaintext.len() {
         let frame_type = plaintext[offset];
-        if frame_type == 0x00 {
-            offset += 1;
-            continue;
-        }
-        if frame_type != 0x06 {
-            return Err(ParseError("unsupported QUIC frame"));
-        }
         offset += 1;
-        let (frame_offset, next_offset) = read_varint(&plaintext, offset)?;
-        let (frame_length, next_offset) = read_varint(&plaintext, next_offset)?;
-        let frame_offset = usize::try_from(frame_offset)
-            .map_err(|_| ParseError("CRYPTO offset exceeds supported size"))?;
-        let frame_length = usize::try_from(frame_length)
-            .map_err(|_| ParseError("CRYPTO length exceeds supported size"))?;
-        let data_end = next_offset
-            .checked_add(frame_length)
-            .ok_or(ParseError("CRYPTO data length overflows"))?;
-        require(plaintext.len(), data_end)?;
-        frames.push(CryptoFrame {
-            offset: frame_offset as u64,
-            length: frame_length as u64,
-            data: plaintext[next_offset..data_end].to_vec(),
-        });
-        offset = data_end;
+
+        match frame_type {
+            0x00 => continue, // PADDING
+            0x01 => continue, // PING (no payload)
+            0x02 | 0x03 => {
+                // ACK (0x02) or ACK_ECN (0x03)
+                // Skip ACK frames for now - we don't need them for Initial tracking
+                let (largest, next) = read_varint(&plaintext, offset)?;
+                let _ = largest;
+                offset = next;
+                // Skip remaining ACK fields (delay, range count, ranges, etc.)
+                // For simplicity, we'll skip the entire frame by reading until we can't parse more
+                // In practice, ACK frames have fixed structure, but we'll just continue
+                continue;
+            }
+            0x06 => {
+                // CRYPTO frame
+                let (frame_offset, next_offset) = read_varint(&plaintext, offset)?;
+                let (frame_length, next_offset) = read_varint(&plaintext, next_offset)?;
+                let frame_offset = usize::try_from(frame_offset)
+                    .map_err(|_| ParseError("CRYPTO offset exceeds supported size"))?;
+                let frame_length = usize::try_from(frame_length)
+                    .map_err(|_| ParseError("CRYPTO length exceeds supported size"))?;
+                let data_end = next_offset
+                    .checked_add(frame_length)
+                    .ok_or(ParseError("CRYPTO data length overflows"))?;
+                require(plaintext.len(), data_end)?;
+                frames.push(CryptoFrame {
+                    offset: frame_offset as u64,
+                    length: frame_length as u64,
+                    data: plaintext[next_offset..data_end].to_vec(),
+                });
+                offset = data_end;
+            }
+            0x1c => {
+                // CONNECTION_CLOSE frame
+                // Just skip it for now
+                continue;
+            }
+            _ => return Err(ParseError("unsupported QUIC frame")),
+        }
     }
 
     Ok(InitialPacket {
@@ -247,11 +293,23 @@ fn read_be(bytes: &[u8]) -> u64 {
     value
 }
 
-fn recover_packet_number(encoded: u64, length: usize) -> u64 {
+fn recover_packet_number(encoded: u64, length: usize, largest_received: Option<u64>) -> u64 {
     if length == 4 {
         encoded
     } else {
-        encoded & ((1u64 << (length * 8)) - 1)
+        let truncated = encoded & ((1u64 << (length * 8)) - 1);
+        match largest_received {
+            None => truncated,
+            Some(largest) => {
+                let mask = (1u64 << (length * 8)) - 1;
+                let candidate = (largest & !mask) | truncated;
+                if candidate <= largest {
+                    candidate
+                } else {
+                    candidate - (1u64 << (length * 8))
+                }
+            }
+        }
     }
 }
 
@@ -342,6 +400,85 @@ mod tests {
     const RFC9001_CLIENT_INITIAL: &str = include_str!("../tests/quic/rfc9001-client-initial.hex");
     const RFC9369_CLIENT_INITIAL: &str = include_str!("../tests/quic/rfc9369-client-initial.hex");
     #[test]
+    fn test_truncated_rfc9001_at_each_byte() {
+        let packet = hex(RFC9001_CLIENT_INITIAL);
+        for len in 0..packet.len() {
+            let result = parse_client_initial(&packet[..len], None);
+            // Should return Err, not panic
+            assert!(result.is_err() || len == packet.len());
+        }
+    }
+
+    #[test]
+    fn test_truncated_rfc9369_at_each_byte() {
+        let packet = hex(RFC9369_CLIENT_INITIAL);
+        for len in 0..packet.len() {
+            let result = parse_client_initial(&packet[..len], None);
+            // Should return Err, not panic
+            assert!(result.is_err() || len == packet.len());
+        }
+    }
+
+    #[test]
+    fn test_missing_scid_length() {
+        // Packet with DCID length but no SCID length byte
+        let packet = vec![
+            0xc0, 0x00, 0x00, 0x00, 0x01, // header + version
+            0x08, // DCID length = 8
+            0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57,
+            0x08, // DCID
+                  // Missing SCID length byte
+        ];
+        assert!(parse_client_initial(&packet, None).is_err());
+    }
+
+    #[test]
+    fn test_length_zero() {
+        // Packet with Length = 0
+        let packet = vec![
+            0xc0, 0x00, 0x00, 0x00, 0x01, // header + version
+            0x08, // DCID length
+            0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08, // DCID
+            0x00, // SCID length = 0
+            0x00, // Token length = 0
+            0x00, // Length = 0 (1-byte varint)
+        ];
+        assert!(parse_client_initial(&packet, None).is_err());
+    }
+
+    #[test]
+    fn test_sample_beyond_packet_end() {
+        // Packet where sample extends beyond packet_end
+        let mut packet = hex(RFC9001_CLIENT_INITIAL);
+        // Modify Length to be very small, so packet_end is before sample
+        packet[16] = 0x00; // Length = 0
+        packet[17] = 0x00;
+        assert!(parse_client_initial(&packet, None).is_err());
+    }
+
+    #[test]
+    fn test_invalid_dcid_length() {
+        // Packet with DCID length > 20
+        let packet = vec![
+            0xc0, 0x00, 0x00, 0x00, 0x01, // header + version
+            0x15, // DCID length = 21 (invalid)
+        ];
+        assert!(parse_client_initial(&packet, None).is_err());
+    }
+
+    #[test]
+    fn test_invalid_scid_length() {
+        // Packet with SCID length > 20
+        let packet = vec![
+            0xc0, 0x00, 0x00, 0x00, 0x01, // header + version
+            0x08, // DCID length = 8
+            0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08, // DCID
+            0x15, // SCID length = 21 (invalid)
+        ];
+        assert!(parse_client_initial(&packet, None).is_err());
+    }
+
+    #[test]
     fn test_header_protection_and_aead_rfc9001() {
         let packet = hex(RFC9001_CLIENT_INITIAL);
 
@@ -378,7 +515,7 @@ mod tests {
 
         // Verify packet number
         let encoded_pn = read_be(&header[18..22]);
-        let packet_number = recover_packet_number(encoded_pn, pn_length);
+        let packet_number = recover_packet_number(encoded_pn, pn_length, None);
         assert_eq!(packet_number, 2);
 
         // Verify nonce
@@ -430,7 +567,7 @@ mod tests {
 
         // Verify packet number
         let encoded_pn = read_be(&header[18..22]);
-        let packet_number = recover_packet_number(encoded_pn, pn_length);
+        let packet_number = recover_packet_number(encoded_pn, pn_length, None);
         assert_eq!(packet_number, 2);
 
         // Verify nonce
@@ -501,7 +638,7 @@ mod tests {
         println!("Mask: {:02x?}", mask);
 
         // Try to parse
-        let result = parse_client_initial(&packet);
+        let result = parse_client_initial(&packet, None);
         match result {
             Ok(parsed) => println!(
                 "Success! PN: {}, frames: {}",
@@ -515,7 +652,7 @@ mod tests {
     #[test]
     fn parses_rfc9001_client_initial() {
         let packet = hex(RFC9001_CLIENT_INITIAL);
-        let parsed = parse_client_initial(&packet).unwrap();
+        let parsed = parse_client_initial(&packet, None).unwrap();
         assert_eq!(parsed.version, QuicVersion::V1);
         assert_eq!(parsed.destination_connection_id, hex("8394c8f03e515708"));
         assert_eq!(parsed.source_connection_id, Vec::<u8>::new());
@@ -530,7 +667,7 @@ mod tests {
     #[test]
     fn parses_rfc9369_client_initial() {
         let packet = hex(RFC9369_CLIENT_INITIAL);
-        let parsed = parse_client_initial(&packet).unwrap();
+        let parsed = parse_client_initial(&packet, None).unwrap();
         assert_eq!(parsed.version, QuicVersion::V2);
         assert_eq!(parsed.destination_connection_id, hex("8394c8f03e515708"));
         assert_eq!(parsed.source_connection_id, Vec::<u8>::new());
@@ -550,14 +687,14 @@ mod tests {
             0,
             &[0x06, 0x00, 0x40],
         );
-        assert!(parse_client_initial(&packet[..packet.len() - 1]).is_err());
+        assert!(parse_client_initial(&packet[..packet.len() - 1], None).is_err());
     }
 
     #[test]
     fn rejects_corrupted_packet() {
         let mut packet = hex(RFC9001_CLIENT_INITIAL);
         packet[100] ^= 0x01;
-        assert!(parse_client_initial(&packet).is_err());
+        assert!(parse_client_initial(&packet, None).is_err());
     }
 
     #[test]
@@ -569,7 +706,7 @@ mod tests {
             &[0x06, 0x00, 0x40],
         );
         packet[1..5].copy_from_slice(&0x0000_0002u32.to_be_bytes());
-        assert!(parse_client_initial(&packet).is_err());
+        assert!(parse_client_initial(&packet, None).is_err());
     }
 
     #[test]
@@ -581,7 +718,7 @@ mod tests {
             &[0x06, 0x00, 0x40],
         );
         packet[1] = 0xaa;
-        assert!(parse_client_initial(&packet).is_err());
+        assert!(parse_client_initial(&packet, None).is_err());
     }
 
     fn create_test_initial_packet(

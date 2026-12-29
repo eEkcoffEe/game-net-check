@@ -11,48 +11,26 @@ fn is_valid_hostname(name: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
 }
 
-/// Извлекает SNI из TLS ClientHello в одном TCP-пакете
+/// Извлекает SNI из необёрнутого TLS Handshake ClientHello
+/// (без заголовков TLS Record, только Handshake payload)
 /// Возвращает отсортированные уникальные имена
-pub fn extract_sni_names(payload: &[u8]) -> Vec<String> {
+pub fn extract_sni_from_handshake(handshake_data: &[u8]) -> Vec<String> {
     let mut names = Vec::new();
     let mut pos = 0;
-    let mut handshake = Vec::new();
-
-    // Парсим TLS records
-    while pos + 5 <= payload.len() {
-        let content_type = payload[pos];
-        let major = payload[pos + 1];
-        let _minor = payload[pos + 2];
-        let length = u16::from_be_bytes([payload[pos + 3], payload[pos + 4]]) as usize;
-        pos += 5;
-
-        if major != 3 || length > 18432 || pos + length > payload.len() {
-            break;
-        }
-
-        // Type 22 = Handshake, Type 20 = Change Cipher Spec, Type 23 = Application Data
-        if content_type == 22 {
-            handshake.extend_from_slice(&payload[pos..pos + length]);
-        } else if content_type != 20 {
-            break;
-        }
-        pos += length;
-    }
 
     // Парсим Handshake messages
-    pos = 0;
-    while pos + 4 <= handshake.len() {
-        let msg_type = handshake[pos];
-        let length = ((handshake[pos + 1] as usize) << 16)
-            | ((handshake[pos + 2] as usize) << 8)
-            | (handshake[pos + 3] as usize);
+    while pos + 4 <= handshake_data.len() {
+        let msg_type = handshake_data[pos];
+        let length = ((handshake_data[pos + 1] as usize) << 16)
+            | ((handshake_data[pos + 2] as usize) << 8)
+            | (handshake_data[pos + 3] as usize);
         pos += 4;
 
-        if pos + length > handshake.len() {
+        if pos + length > handshake_data.len() {
             break;
         }
 
-        let body = &handshake[pos..pos + length];
+        let body = &handshake_data[pos..pos + length];
         pos += length;
 
         // Type 1 = ClientHello
@@ -151,6 +129,37 @@ pub fn extract_sni_names(payload: &[u8]) -> Vec<String> {
     names
 }
 
+/// Извлекает SNI из TLS ClientHello в одном TCP-пакете
+/// Возвращает отсортированные уникальные имена
+pub fn extract_sni_names(payload: &[u8]) -> Vec<String> {
+    let mut handshake = Vec::new();
+    let mut pos = 0;
+
+    // Парсим TLS records
+    while pos + 5 <= payload.len() {
+        let content_type = payload[pos];
+        let major = payload[pos + 1];
+        let _minor = payload[pos + 2];
+        let length = u16::from_be_bytes([payload[pos + 3], payload[pos + 4]]) as usize;
+        pos += 5;
+
+        if major != 3 || length > 18432 || pos + length > payload.len() {
+            break;
+        }
+
+        // Type 22 = Handshake, Type 20 = Change Cipher Spec, Type 23 = Application Data
+        if content_type == 22 {
+            handshake.extend_from_slice(&payload[pos..pos + length]);
+        } else if content_type != 20 {
+            break;
+        }
+        pos += length;
+    }
+
+    // Use shared logic for handshake parsing
+    extract_sni_from_handshake(&handshake)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,6 +242,23 @@ mod tests {
     fn test_truncated_packet() {
         let payload = vec![22, 3, 1, 0, 10, 1, 0, 0, 5, 3];
         let result = extract_sni_names(&payload);
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_extract_sni_from_handshake_with_sni() {
+        let payload = build_test_clienthello(Some("example.com"));
+        // Extract just the handshake part (skip TLS record header)
+        let handshake = &payload[5..];
+        let result = extract_sni_from_handshake(handshake);
+        assert_eq!(result, vec!["example.com"]);
+    }
+
+    #[test]
+    fn test_extract_sni_from_handshake_without_sni() {
+        let payload = build_test_clienthello(None);
+        let handshake = &payload[5..];
+        let result = extract_sni_from_handshake(handshake);
         assert!(result.is_empty());
     }
 }

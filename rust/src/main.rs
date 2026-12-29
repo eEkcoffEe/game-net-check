@@ -16,6 +16,8 @@ mod udp_diagnostics;
 
 mod reorder;
 
+mod quic_crypto;
+mod quic_tracker;
 mod target_pids;
 
 mod monitor_core;
