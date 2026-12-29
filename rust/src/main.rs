@@ -30,6 +30,7 @@ mod live_monitor;
 mod network;
 mod podkop_rules;
 mod processes;
+mod quic;
 mod recording;
 mod settings;
 mod tls_sni;
