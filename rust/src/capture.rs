@@ -11,6 +11,28 @@ use crate::interfaces::get_interfaces;
 use crate::network::{Direction, FlowKey, PacketEvent, Protocol};
 use crate::tls_sni::extract_sni_names;
 
+/// Максимальный размер передаваемого UDP payload QUIC Initial.
+pub const QUIC_INITIAL_MAX_LEN: usize = 8192;
+
+/// Дешёвая предварительная проверка UDP payload на QUIC Long Header
+/// и тип Initial (v1 или v2). Не выполняет криптографию.
+fn looks_like_quic_initial(payload: &[u8]) -> bool {
+    if payload.len() < 7 {
+        return false;
+    }
+    let first = payload[0];
+    if first & 0x80 == 0 || first & 0x40 == 0 {
+        return false;
+    }
+    let version = u32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]);
+    let expected_type: u8 = match version {
+        0x0000_0001 => 0,
+        0x6b33_43cf => 1,
+        _ => return false,
+    };
+    (first >> 4) & 0x03 == expected_type
+}
+
 pub struct CaptureStats {
     pub interface_name: String,
     pub datalink: i32,
@@ -210,6 +232,25 @@ fn parse_packet(
             let sni_names = extract_sni_names(tcp_payload);
             if let Some(first_name) = sni_names.first() {
                 event.tls_sni = Some(first_name.clone());
+            }
+        }
+    }
+
+    // Извлекаем QUIC Initial payload для исходящих UDP пакетов на порт 443
+    if protocol == Protocol::Udp && outgoing && remote_port == 443 {
+        // Извлекаем UDP payload
+        let udp_payload_start = offset + ihl + 8;
+        let udp_payload_end = udp_payload_start + payload_len;
+
+        // Проверяем, что данные доступны (не обрезаны)
+        if udp_payload_end <= data.len()
+            && let Some(udp_payload) = data.get(udp_payload_start..udp_payload_end)
+        {
+            // Дешёвая предварительная проверка QUIC Initial
+            if looks_like_quic_initial(udp_payload) {
+                // Ограничиваем размер до QUIC_INITIAL_MAX_LEN
+                let limited_len = udp_payload.len().min(QUIC_INITIAL_MAX_LEN);
+                event.quic_initial = Some(udp_payload[..limited_len].to_vec());
             }
         }
     }
@@ -608,5 +649,125 @@ mod tests {
         let event = parse_packet(&packet, 1, local_ip, packet.len(), 123456).unwrap();
         assert_eq!(event.flow_key.protocol, Protocol::Udp);
         assert!(event.dns.is_none());
+    }
+
+    fn hex_to_vec(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    const RFC9001_HEX: &str = include_str!("../tests/quic/rfc9001-client-initial.hex");
+    const RFC9369_HEX: &str = include_str!("../tests/quic/rfc9369-client-initial.hex");
+
+    #[test]
+    fn test_outbound_quic_v1_initial() {
+        let local_ip = Ipv4Addr::new(192, 168, 1, 100);
+        let remote_ip = Ipv4Addr::new(8, 8, 8, 8);
+        let quic_payload = hex_to_vec(RFC9001_HEX);
+        let packet = build_ethernet_ipv4_udp(local_ip, remote_ip, 5353, 443, &quic_payload);
+        let event = parse_packet(&packet, 1, local_ip, packet.len(), 123456).unwrap();
+
+        assert_eq!(event.flow_key.protocol, Protocol::Udp);
+        assert_eq!(event.direction, Direction::Outbound);
+        assert_eq!(event.flow_key.remote_port, 443);
+        assert!(event.quic_initial.is_some());
+        assert_eq!(event.quic_initial.unwrap(), quic_payload);
+    }
+
+    #[test]
+    fn test_outbound_quic_v2_initial() {
+        let local_ip = Ipv4Addr::new(192, 168, 1, 100);
+        let remote_ip = Ipv4Addr::new(8, 8, 8, 8);
+        let quic_payload = hex_to_vec(RFC9369_HEX);
+        let packet = build_ethernet_ipv4_udp(local_ip, remote_ip, 5353, 443, &quic_payload);
+        let event = parse_packet(&packet, 1, local_ip, packet.len(), 123456).unwrap();
+
+        assert_eq!(event.flow_key.protocol, Protocol::Udp);
+        assert_eq!(event.direction, Direction::Outbound);
+        assert!(event.quic_initial.is_some());
+    }
+
+    #[test]
+    fn test_inbound_udp_no_quic_initial() {
+        let local_ip = Ipv4Addr::new(192, 168, 1, 100);
+        let remote_ip = Ipv4Addr::new(8, 8, 8, 8);
+        let quic_payload = hex_to_vec(RFC9001_HEX);
+        // Inbound: remote -> local
+        let packet = build_ethernet_ipv4_udp(remote_ip, local_ip, 443, 5353, &quic_payload);
+        let event = parse_packet(&packet, 1, local_ip, packet.len(), 123456).unwrap();
+
+        assert_eq!(event.direction, Direction::Inbound);
+        assert!(event.quic_initial.is_none());
+    }
+
+    #[test]
+    fn test_udp_443_not_quic() {
+        let local_ip = Ipv4Addr::new(192, 168, 1, 100);
+        let remote_ip = Ipv4Addr::new(8, 8, 8, 8);
+        let payload = vec![0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+        let packet = build_ethernet_ipv4_udp(local_ip, remote_ip, 5353, 443, &payload);
+        let event = parse_packet(&packet, 1, local_ip, packet.len(), 123456).unwrap();
+
+        assert_eq!(event.direction, Direction::Outbound);
+        assert!(event.quic_initial.is_none());
+    }
+
+    #[test]
+    fn test_quic_wrong_port() {
+        let local_ip = Ipv4Addr::new(192, 168, 1, 100);
+        let remote_ip = Ipv4Addr::new(8, 8, 8, 8);
+        let quic_payload = hex_to_vec(RFC9001_HEX);
+        let packet = build_ethernet_ipv4_udp(local_ip, remote_ip, 5353, 80, &quic_payload);
+        let event = parse_packet(&packet, 1, local_ip, packet.len(), 123456).unwrap();
+
+        assert!(event.quic_initial.is_none());
+    }
+
+    #[test]
+    fn test_quic_truncated_payload() {
+        let local_ip = Ipv4Addr::new(192, 168, 1, 100);
+        let remote_ip = Ipv4Addr::new(8, 8, 8, 8);
+        let mut quic_payload = hex_to_vec(RFC9001_HEX);
+        quic_payload.truncate(6); // Too short (< 7 bytes minimum)
+        let packet = build_ethernet_ipv4_udp(local_ip, remote_ip, 5353, 443, &quic_payload);
+        let event = parse_packet(&packet, 1, local_ip, packet.len(), 123456).unwrap();
+
+        assert!(event.quic_initial.is_none());
+    }
+
+    #[test]
+    fn test_quic_unknown_version() {
+        let local_ip = Ipv4Addr::new(192, 168, 1, 100);
+        let remote_ip = Ipv4Addr::new(8, 8, 8, 8);
+        // Long Header, fixed bit set, но неизвестная версия 0x00000002
+        let mut payload = vec![0xc0, 0x00, 0x00, 0x00, 0x02];
+        payload.extend_from_slice(&[0x00; 30]);
+        let packet = build_ethernet_ipv4_udp(local_ip, remote_ip, 5353, 443, &payload);
+        let event = parse_packet(&packet, 1, local_ip, packet.len(), 123456).unwrap();
+
+        assert!(event.quic_initial.is_none());
+    }
+
+    #[test]
+    fn test_packet_event_serialization_compatibility() {
+        let key = FlowKey {
+            protocol: Protocol::Udp,
+            local_ip: Ipv4Addr::new(192, 168, 1, 100),
+            local_port: 5353,
+            remote_ip: Ipv4Addr::new(8, 8, 8, 8),
+            remote_port: 443,
+        };
+        let mut event = PacketEvent::new(key, Direction::Outbound, 123456, 100, 50, None);
+        event.quic_initial = Some(vec![0xc0, 0x00, 0x00, 0x00, 0x01]);
+
+        let json = serde_json::to_string(&event).expect("сериализация не удалась");
+        let restored: PacketEvent = serde_json::from_str(&json).expect("десериализация не удалась");
+
+        // quic_initial помечен #[serde(skip)] — в JSON не попадает
+        assert!(restored.quic_initial.is_none());
+        assert_eq!(restored.flow_key, event.flow_key);
+        assert!(!json.contains("quic_initial"));
     }
 }

@@ -14,6 +14,7 @@ use crate::flow_stats::{FLOW_STATS_TTL_US, FlowStats};
 use crate::monitor_pipeline::{MonitorPipeline, PipelineSnapshot};
 use crate::network::{EtwEvent, FlowKey, PacketEvent};
 use crate::processes::get_processes;
+use crate::quic_tracker::QuicFlowDomain;
 use crate::reorder::ReorderError;
 use crate::target_pids::TargetPidTracker;
 use crate::tcp_diagnostics::TcpCandidate;
@@ -160,12 +161,14 @@ fn record_dns_observation(
 
 /// Сопоставляем подтверждённые PID, IP и время последнего исходящего пакета.
 /// Объединяет DNS-данные из Event Log, Npcap и DNS-кэша для отображения.
-/// SNI из TLS имеет приоритет над DNS-кэшем.
+/// Приоритет: TLS SNI (TCP), QUIC SNI (UDP); DNS — резервный источник.
+/// При Ambiguous результат DNS-кэшем не подменяется.
 fn matched_domains(
     event_log_storage: &DnsStorage,
     npcap_mappings: &[DnsMapping],
     dns_cache: &crate::dns_display_cache::DnsDisplayCache,
     sni_cache: &std::collections::HashMap<(u32, FlowKey), (String, u64)>,
+    quic_domains: &std::collections::HashMap<(u32, FlowKey), QuicFlowDomain>,
     flows: &[FlowStats],
     now_us: u64,
 ) -> std::collections::HashMap<(u32, FlowKey), LookupResult> {
@@ -175,7 +178,7 @@ fn matched_domains(
         if let Some(last_outbound) = flow.last_outbound_us
             && now_us.saturating_sub(last_outbound) <= FLOW_STATS_TTL_US
         {
-            // Приоритет: SNI из TLS
+            // Приоритет: SNI из TLS (TCP-потоки)
             if let Some((sni_name, _)) = sni_cache.get(&(flow.pid, flow.flow_key)) {
                 domains.insert(
                     (flow.pid, flow.flow_key),
@@ -184,7 +187,24 @@ fn matched_domains(
                 continue;
             }
 
-            // Ищем в Event Log
+            // Приоритет: QUIC SNI (UDP-потоки); при Ambiguous
+            // результат DNS-кэшем не подменяем
+            if let Some(quic_domain) = quic_domains.get(&(flow.pid, flow.flow_key)) {
+                match quic_domain {
+                    QuicFlowDomain::Unique(name) => {
+                        domains.insert(
+                            (flow.pid, flow.flow_key),
+                            LookupResult::Unique(name.clone()),
+                        );
+                    }
+                    QuicFlowDomain::Ambiguous => {
+                        domains.insert((flow.pid, flow.flow_key), LookupResult::Ambiguous);
+                    }
+                }
+                continue;
+            }
+
+            // Резервные источники: Event Log и Npcap
             let event_log_result =
                 event_log_storage.lookup(flow.pid, flow.flow_key.remote_ip, last_outbound);
 
@@ -525,6 +545,7 @@ pub fn run_live_monitor(
                     &snapshot.monitor.dns_mappings,
                     pipeline.dns_display_cache(),
                     &snapshot.monitor.sni_cache,
+                    &snapshot.monitor.quic_domains,
                     &snapshot.monitor.flows,
                     now_us,
                 );
@@ -673,6 +694,7 @@ pub fn run_live_monitor(
         &snapshot.monitor.dns_mappings,
         &dns_display_cache,
         &snapshot.monitor.sni_cache,
+        &snapshot.monitor.quic_domains,
         &snapshot.monitor.flows,
         unix_now_us(),
     );
@@ -799,12 +821,14 @@ mod dns_tests {
         };
         let empty_cache = crate::dns_display_cache::DnsDisplayCache::new();
         let empty_sni_cache = std::collections::HashMap::new();
+        let empty_quic_domains = std::collections::HashMap::new();
         assert!(
             matched_domains(
                 &storage,
                 &[],
                 &empty_cache,
                 &empty_sni_cache,
+                &empty_quic_domains,
                 &[flow.clone()],
                 2_000_000
             )
@@ -817,6 +841,7 @@ mod dns_tests {
                 &[],
                 &empty_cache,
                 &empty_sni_cache,
+                &empty_quic_domains,
                 &[flow.clone()],
                 2_000_000
             )
@@ -829,6 +854,7 @@ mod dns_tests {
                 &[],
                 &empty_cache,
                 &empty_sni_cache,
+                &empty_quic_domains,
                 &[flow.clone()],
                 1_000_001 + FLOW_STATS_TTL_US + 1,
             )
@@ -841,6 +867,7 @@ mod dns_tests {
                 &[],
                 &empty_cache,
                 &empty_sni_cache,
+                &empty_quic_domains,
                 &[flow],
                 2_000_000
             )

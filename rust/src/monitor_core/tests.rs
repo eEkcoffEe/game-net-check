@@ -1,6 +1,7 @@
 use super::*;
 use crate::flow_stats::FLOW_STATS_TTL_US;
-use crate::network::{EtwEvent, EtwEventKind, FlowKey, PacketEvent, Protocol};
+use crate::network::{Direction, EtwEvent, EtwEventKind, FlowKey, PacketEvent, Protocol};
+use crate::quic_tracker::QuicFlowDomain;
 use std::net::Ipv4Addr;
 
 fn key(protocol: Protocol, port: u16) -> FlowKey {
@@ -45,6 +46,21 @@ fn packet_with_sni(
     let mut pkt = PacketEvent::new(key, direction, time, 100, 60, None);
     pkt.tls_sni = Some(sni);
     core.process_event(CorrelationEvent::Packet(pkt));
+}
+
+fn quic_packet(core: &mut MonitorCore, key: FlowKey, time: u64, dcid: [u8; 8]) {
+    let mut payload = hex_bytes(include_str!("../../tests/quic/rfc9001-client-initial.hex").trim());
+    payload[6..14].copy_from_slice(&dcid);
+    let mut pkt = PacketEvent::new(key, Direction::Outbound, time, 100, 60, None);
+    pkt.quic_initial = Some(payload);
+    core.process_event(CorrelationEvent::Packet(pkt));
+}
+
+fn hex_bytes(bytes: &str) -> Vec<u8> {
+    (0..bytes.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&bytes[index..index + 2], 16).unwrap())
+        .collect()
 }
 
 #[test]
@@ -647,4 +663,218 @@ fn test_dns_display_cache_without_pid() {
         }
         _ => panic!("Expected Unique domain"),
     }
+}
+
+#[test]
+fn test_quic_sni_target_pid_extracted() {
+    let mut core = MonitorCore::new(HashSet::from([1111]), 10);
+    let flow = key(Protocol::Udp, 10000);
+
+    etw(&mut core, flow, 1111, EtwEventKind::Receive, 1_000_000);
+    quic_packet(
+        &mut core,
+        flow,
+        2_000_000,
+        [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08],
+    );
+
+    let snapshot = core.snapshot(3_000_000);
+    assert_eq!(snapshot.quic_domains.len(), 1);
+    assert_eq!(
+        snapshot.quic_domains.get(&(1111, flow)),
+        Some(&QuicFlowDomain::Unique("example.com".to_string()))
+    );
+    // Результат хранится отдельно от TCP sni_cache
+    assert!(snapshot.sni_cache.is_empty());
+}
+
+#[test]
+fn test_quic_sni_unknown_pid_not_recorded() {
+    let mut core = MonitorCore::new(HashSet::from([1111]), 10);
+    let flow = key(Protocol::Udp, 10000);
+
+    // PID не связан с потоком через ETW: корреляция не подтверждена
+    quic_packet(
+        &mut core,
+        flow,
+        2_000_000,
+        [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08],
+    );
+
+    let snapshot = core.snapshot(3_000_000);
+    assert!(snapshot.quic_domains.is_empty());
+}
+
+#[test]
+fn test_quic_sni_non_target_pid_not_recorded() {
+    let mut core = MonitorCore::new(HashSet::from([1111]), 10);
+    let flow = key(Protocol::Udp, 10000);
+
+    // PID 2222 не является целевым
+    etw(&mut core, flow, 2222, EtwEventKind::Receive, 1_000_000);
+    quic_packet(
+        &mut core,
+        flow,
+        2_000_000,
+        [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08],
+    );
+
+    let snapshot = core.snapshot(3_000_000);
+    assert!(snapshot.quic_domains.is_empty());
+}
+
+#[test]
+fn test_quic_state_cleared_on_pid_removal() {
+    let mut core = MonitorCore::new(HashSet::from([1111]), 10);
+    let flow = key(Protocol::Udp, 10000);
+
+    etw(&mut core, flow, 1111, EtwEventKind::Receive, 1_000_000);
+    quic_packet(
+        &mut core,
+        flow,
+        2_000_000,
+        [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08],
+    );
+
+    let snapshot = core.snapshot(3_000_000);
+    assert_eq!(snapshot.quic_domains.len(), 1);
+
+    // Удаление PID очищает QUIC-состояние
+    core.update_target_pids(HashSet::new());
+
+    let snapshot = core.snapshot(3_000_000);
+    assert!(snapshot.quic_domains.is_empty());
+}
+
+#[test]
+fn test_quic_state_cleared_on_flow_removal() {
+    let mut core = MonitorCore::new(HashSet::from([1111]), 10);
+    let flow = key(Protocol::Udp, 10000);
+
+    etw(&mut core, flow, 1111, EtwEventKind::Receive, 1_000_000);
+    quic_packet(
+        &mut core,
+        flow,
+        2_000_000,
+        [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08],
+    );
+
+    let snapshot = core.snapshot(3_000_000);
+    assert_eq!(snapshot.quic_domains.len(), 1);
+
+    // Поток удаляется из FlowStats по TTL: QUIC-состояние очищается
+    let expire_time = 2_000_000 + FLOW_STATS_TTL_US + PRUNE_INTERVAL_US;
+    core.advance_time(expire_time);
+
+    let snapshot = core.snapshot(expire_time);
+    assert!(snapshot.quic_domains.is_empty());
+}
+
+#[test]
+fn test_quic_new_connection_different_cid_does_not_inherit() {
+    let mut core = MonitorCore::new(HashSet::from([1111]), 10);
+    let flow = key(Protocol::Udp, 10000);
+
+    etw(&mut core, flow, 1111, EtwEventKind::Receive, 1_000_000);
+
+    // Первое соединение подтверждает домен example.com
+    quic_packet(
+        &mut core,
+        flow,
+        2_000_000,
+        [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08],
+    );
+    let snapshot = core.snapshot(3_000_000);
+    assert_eq!(
+        snapshot.quic_domains.get(&(1111, flow)),
+        Some(&QuicFlowDomain::Unique("example.com".to_string()))
+    );
+
+    // Новое соединение с другим CID: домен потока сохраняется,
+    // домен старого соединения новому не передаётся
+    quic_packet(
+        &mut core,
+        flow,
+        4_000_000,
+        [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+    );
+
+    let snapshot = core.snapshot(5_000_000);
+    assert_eq!(
+        snapshot.quic_domains.get(&(1111, flow)),
+        Some(&QuicFlowDomain::Unique("example.com".to_string()))
+    );
+}
+
+#[test]
+fn test_quic_ambiguous_flow_not_replaced_by_dns() {
+    let mut core = MonitorCore::new(HashSet::from([1111]), 10);
+    let flow = key(Protocol::Udp, 10000);
+    let target_ip = Ipv4Addr::new(93, 184, 216, 34);
+
+    etw(&mut core, flow, 1111, EtwEventKind::Receive, 1_000_000);
+
+    // Подтверждённое имя активного соединения
+    quic_packet(
+        &mut core,
+        flow,
+        2_000_000,
+        [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08],
+    );
+    let snapshot = core.snapshot(3_000_000);
+    assert_eq!(
+        snapshot.quic_domains.get(&(1111, flow)),
+        Some(&QuicFlowDomain::Unique("example.com".to_string()))
+    );
+
+    // Несколько разных подтверждённых доменов одного UDP-потока:
+    // результат — Ambiguous
+    core.quic_tracker.connections.insert(
+        crate::quic_tracker::ConnectionStateKey {
+            pid: 1111,
+            flow_key: flow.clone(),
+            version: crate::quic::QuicVersion::V1,
+            dcid: vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+            scid: Vec::new(),
+        },
+        crate::quic_tracker::ConnectionState {
+            largest_received: Some(0),
+            reassembler: crate::quic_crypto::CryptoReassembler::new(),
+            last_update: std::time::Instant::now(),
+            blocked: false,
+            names: vec!["other.com".to_string()],
+        },
+    );
+    core.quic_tracker.refresh_flow(1111, flow.clone());
+
+    let snapshot = core.snapshot(3_000_000);
+    assert_eq!(
+        snapshot.quic_domains.get(&(1111, flow)),
+        Some(&QuicFlowDomain::Ambiguous)
+    );
+
+    // DNS-резерв даёт домен для того же IP: при Ambiguous
+    // результат не подменяется DNS-кэшем
+    let mut dns_packet = PacketEvent::new(
+        key(Protocol::Udp, 53),
+        Direction::Inbound,
+        4_000_000,
+        100,
+        60,
+        None,
+    );
+    dns_packet.dns = Some(crate::dns_wire::DnsMessage {
+        transaction_id: 42,
+        is_response: true,
+        query_name: "dns-fallback.com".to_string(),
+        query_type: 1,
+        ipv4_addresses: vec![target_ip],
+    });
+    core.process_event(CorrelationEvent::Packet(dns_packet));
+
+    let snapshot = core.snapshot(5_000_000);
+    assert_eq!(
+        snapshot.quic_domains.get(&(1111, flow)),
+        Some(&QuicFlowDomain::Ambiguous)
+    );
 }

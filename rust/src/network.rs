@@ -109,6 +109,9 @@ pub struct PacketEvent {
     pub dns: Option<crate::dns_wire::DnsMessage>,
     #[serde(skip)]
     pub tls_sni: Option<String>,
+    /// Полный проверенный UDP payload QUIC Initial пакета (очередь для QuicTracker)
+    #[serde(skip)]
+    pub quic_initial: Option<Vec<u8>>,
 }
 
 impl PacketEvent {
@@ -129,6 +132,7 @@ impl PacketEvent {
             tcp_flags,
             dns: None,
             tls_sni: None,
+            quic_initial: None,
         }
     }
 }

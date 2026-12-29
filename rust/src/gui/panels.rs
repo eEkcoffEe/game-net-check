@@ -355,7 +355,7 @@ pub(super) fn dns_status_bar(
     }
     let tooltip = if let Some(view) = snapshot {
         format!(
-            "Методы определения: DNS и TLS SNI\nУникальные домены: {}\nПотери DNS: {}\nОшибка коллектора: {}",
+            "Методы определения: DNS, TLS SNI, QUIC SNI\nУникальные домены: {}\nПотери DNS: {}\nОшибка коллектора: {}",
             view.dns_mapped,
             view.dropped_dns,
             view.dns_error.as_deref().unwrap_or("—"),

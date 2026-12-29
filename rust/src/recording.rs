@@ -74,6 +74,7 @@ mod tests {
                     tcp_flags: None,
                     dns: None,
                     tls_sni: None,
+                    quic_initial: None,
                 }],
                 dropped_etw: 7,
                 dropped_packets: 3,

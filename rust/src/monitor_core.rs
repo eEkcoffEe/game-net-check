@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use crate::correlation::{CorrelationEvent, Correlator};
 use crate::dns_display_cache::DnsDisplayCache;
@@ -6,6 +7,7 @@ use crate::dns_mapping::{DnsMapping, DnsStorage};
 use crate::dns_transactions::DnsTransactionTracker;
 use crate::flow_stats::{FlowStats, FlowStatsAccumulator};
 use crate::network::{Direction, FlowKey, Protocol};
+use crate::quic_tracker::{QuicFlowDomain, QuicTracker};
 use crate::tcp_diagnostics::{TcpCandidate, TcpDiagnostics};
 use crate::udp_diagnostics::{UdpCandidate, UdpDiagnostics};
 
@@ -29,6 +31,8 @@ pub struct MonitorSnapshot {
     pub domain_map:
         std::collections::HashMap<std::net::Ipv4Addr, crate::dns_display_cache::DisplayDomain>,
     pub sni_cache: HashMap<(u32, FlowKey), (String, u64)>,
+    /// Подтверждённые QUIC SNI по ключу (PID, FlowKey); отдельно от sni_cache
+    pub quic_domains: HashMap<(u32, FlowKey), QuicFlowDomain>,
     #[allow(dead_code)]
     pub dns_tracker_disabled: bool,
     #[allow(dead_code)]
@@ -51,6 +55,7 @@ pub struct MonitorCore {
     dns_storage: DnsStorage,
     dns_display_cache: DnsDisplayCache,
     sni_cache: HashMap<(u32, FlowKey), (String, u64)>,
+    quic_tracker: QuicTracker,
     target_pids: HashSet<u32>,
     last_prune_us: Option<u64>,
     etw_events: u64,
@@ -81,6 +86,7 @@ impl MonitorCore {
             dns_storage: DnsStorage::new(),
             dns_display_cache: DnsDisplayCache::new(),
             sni_cache: HashMap::new(),
+            quic_tracker: QuicTracker::new(),
             target_pids,
             last_prune_us: None,
             etw_events: 0,
@@ -126,6 +132,7 @@ impl MonitorCore {
             self.udp.remove_pid(*pid);
             self.dns_tracker.remove_pid(*pid);
             self.dns_storage.remove_pid(*pid);
+            self.quic_tracker.remove_pid(*pid);
         }
 
         // Удаляем SNI записи только для удалённых PID
@@ -188,6 +195,16 @@ impl MonitorCore {
 
         if !self.udp.observe(&packet, pid, &self.target_pids) {
             self.udp_limit_rejections += 1;
+        }
+
+        // QUIC SNI: Initial обрабатывается после корреляции PID
+        // только при подтверждённом ненулевом целевом PID.
+        // Результаты хранятся отдельно от TCP sni_cache.
+        if let Some(payload) = &packet.quic_initial {
+            if let Some(pid) = pid.filter(|p| *p != 0 && self.target_pids.contains(p)) {
+                self.quic_tracker
+                    .observe_initial(payload, pid, packet.flow_key, Instant::now());
+            }
         }
 
         // Заполняем DNS-кэш для отображения из packet.dns (независимо от PID)
@@ -276,13 +293,14 @@ impl MonitorCore {
         self.flows.prune_expired(now_us);
         let flows_after = self.flows.snapshot();
 
-        // Удаляем SNI для потоков, удалённых из FlowStats
+        // Удаляем SNI и QUIC-состояние для потоков, удалённых из FlowStats
         for flow in &flows_before {
             if !flows_after
                 .iter()
                 .any(|f| f.pid == flow.pid && f.flow_key == flow.flow_key)
             {
                 self.sni_cache.remove(&(flow.pid, flow.flow_key));
+                self.quic_tracker.remove_flow(&flow.flow_key);
             }
         }
 
@@ -291,6 +309,9 @@ impl MonitorCore {
         self.dns_tracker.cleanup_expired(now_us);
         self.dns_storage.cleanup_expired(now_us);
         self.dns_display_cache.cleanup_expired(now_us);
+        // Незавершённые QUIC handshake удаляются по истечении TTL;
+        // уже найденный домен сохраняется, пока поток активен
+        self.quic_tracker.prune_expired();
         // SNI удаляется вместе с потоками в update_target_pids
     }
 
@@ -327,6 +348,7 @@ impl MonitorCore {
             dns_mappings: self.dns_storage.lookup_all(),
             domain_map: self.dns_display_cache.snapshot(now_us),
             sni_cache: self.sni_cache.clone(),
+            quic_domains: self.quic_tracker.domains().clone(),
             dns_tracker_disabled: self.dns_tracker.is_disabled(),
             dns_storage_count: self.dns_storage.len(),
             dns_npcap_requests: self.dns_npcap_requests,
