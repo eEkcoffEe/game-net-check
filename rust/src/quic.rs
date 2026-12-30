@@ -6,7 +6,7 @@
 
 use aes::Aes128;
 use aes::cipher::generic_array::GenericArray;
-use aes::cipher::{BlockEncrypt, BlockSizeUser, KeyInit};
+use aes::cipher::{BlockEncrypt, KeyInit};
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes128Gcm, Key, Nonce};
 use hkdf::Hkdf;
