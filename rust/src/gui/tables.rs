@@ -46,6 +46,7 @@ pub(super) fn compact_flows_table(
                 match severity {
                     UdpSeverity::Strong => FlowStatus::Problem,
                     UdpSeverity::Warning => FlowStatus::Warning,
+                    UdpSeverity::NoReply => FlowStatus::Warning,
                 }
             } else {
                 FlowStatus::Ok
@@ -258,6 +259,9 @@ pub(super) fn flows_table(
                     UdpSeverity::Strong => {
                         ui.colored_label(RED, "UDP: Strong");
                     }
+                    UdpSeverity::NoReply => {
+                        ui.colored_label(GOLD, "UDP: Нет ответа");
+                    }
                 }
             } else {
                 ui.colored_label(MUTED, "—");
@@ -330,6 +334,9 @@ pub(super) fn udp_candidates_table(ui: &mut egui::Ui, candidates: &[UdpCandidate
                     }
                     UdpSeverity::Strong => {
                         ui.colored_label(RED, "Strong");
+                    }
+                    UdpSeverity::NoReply => {
+                        ui.colored_label(GOLD, "Нет ответа");
                     }
                 }
                 ui.end_row();

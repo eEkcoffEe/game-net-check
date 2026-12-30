@@ -122,6 +122,7 @@ pub(super) fn analyze_batch(
         let severity = match candidate.severity {
             udp_diagnostics::UdpSeverity::Warning => "Warning",
             udp_diagnostics::UdpSeverity::Strong => "Strong",
+            udp_diagnostics::UdpSeverity::NoReply => "Нет ответа",
         };
         println!(
             "{} | {} | {} | {} | {} | {} | {:.3} | {}",

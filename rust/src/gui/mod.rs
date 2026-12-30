@@ -188,7 +188,15 @@ impl SnapshotView {
 
     fn candidate_count(&self) -> usize {
         if self.complete {
-            self.tcp_candidates.len() + self.udp_candidates.len()
+            // Только UDP Strong и TCP кандидаты считаются для Podkop
+            self.tcp_candidates.len()
+                + self
+                    .udp_candidates
+                    .iter()
+                    .filter(|candidate| {
+                        candidate.severity == crate::udp_diagnostics::UdpSeverity::Strong
+                    })
+                    .count()
         } else {
             0
         }

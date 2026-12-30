@@ -25,7 +25,7 @@ fn detect(items: &[(PacketEvent, Option<u32>)]) -> Vec<UdpCandidate> {
 }
 
 #[test]
-fn warning_at_exact_thresholds() {
+fn scenario_a_warning_at_exact_thresholds() {
     // 10 исходящих в момент 0, ответ целевого PID в 1_000_000,
     // затем 10 исходящих с 2_000_000 до 5_000_000 мкс.
     // Хвост ровно на границах: 10 пакетов и 3_000_000 мкс.
@@ -46,6 +46,41 @@ fn warning_at_exact_thresholds() {
     assert_eq!(c.tail_packets, 10);
     assert_eq!(c.tail_us, 3_000_000);
     assert_eq!(c.severity, UdpSeverity::Warning);
+    assert_eq!(c.reason, UdpAnomalyReason::RepliesStopped);
+}
+
+#[test]
+fn scenario_b_no_reply_warning_at_thresholds() {
+    // 20 пакетов за 5 секунд (0..5_000_000)
+    let mut events: Vec<(PacketEvent, Option<u32>)> = Vec::new();
+    for i in 0..20 {
+        let t = (i as u64 * 5_000_000) / 19; // 0..5_000_000
+        events.push((pkt(Direction::Outbound, t), Some(TARGET_PID)));
+    }
+
+    let candidates = detect(&events);
+    assert_eq!(candidates.len(), 1);
+    let c = &candidates[0];
+    assert_eq!(c.out_packets, 20);
+    assert_eq!(c.severity, UdpSeverity::Warning);
+    assert_eq!(c.reason, UdpAnomalyReason::NoRepliesObserved);
+}
+
+#[test]
+fn scenario_b_no_reply_strong_at_thresholds() {
+    // 50 исходящих без ответа за 10 секунд (0..10_000_000)
+    let mut events: Vec<(PacketEvent, Option<u32>)> = Vec::new();
+    for i in 0..50 {
+        let t = (i as u64 * 10_000_000) / 49; // 0..10_000_000
+        events.push((pkt(Direction::Outbound, t), Some(TARGET_PID)));
+    }
+
+    let candidates = detect(&events);
+    assert_eq!(candidates.len(), 1);
+    let c = &candidates[0];
+    assert_eq!(c.out_packets, 50);
+    assert_eq!(c.severity, UdpSeverity::Strong);
+    assert_eq!(c.reason, UdpAnomalyReason::NoRepliesObserved);
 }
 
 #[test]
@@ -65,26 +100,84 @@ fn strong_candidate_after_inbound_and_long_tail() {
     assert_eq!(c.severity, UdpSeverity::Strong);
     assert_eq!(c.tail_packets, 50);
     assert_eq!(c.tail_us, 10_000_000);
+    assert_eq!(c.reason, UdpAnomalyReason::RepliesStopped);
 }
 
 #[test]
-fn no_candidate_without_confirmed_inbound() {
-    // Длительная отправка без ответа: ни одного кандидата.
-    let mut events: Vec<(PacketEvent, Option<u32>)> = Vec::new();
-    for i in 0..60 {
-        let t = (i as u64 * 10_000_000) / 59;
-        events.push((pkt(Direction::Outbound, t), Some(TARGET_PID)));
-    }
-    assert!(detect(&events).is_empty());
+fn no_candidate_below_all_thresholds() {
+    // 1 исходящий пакет без ответа — статус "Нет ответа"
+    let events = vec![(pkt(Direction::Outbound, 0), Some(TARGET_PID))];
+    let candidates = detect(&events);
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].severity, UdpSeverity::NoReply);
 
-    // Входящий пакет с неизвестным PID сбрасывает хвост,
-    // но не подтверждает ответы: кандидата по-прежнему нет.
-    events.push((pkt(Direction::Inbound, 10_500_000), None));
-    for i in 0..10 {
-        let t = 11_000_000 + i * 300_000;
+    // 4 пакета без ответа — статус "Нет ответа"
+    let mut events: Vec<(PacketEvent, Option<u32>)> = Vec::new();
+    for i in 0..4 {
+        let t = i * 300_000;
         events.push((pkt(Direction::Outbound, t), Some(TARGET_PID)));
     }
-    assert!(detect(&events).is_empty());
+    let candidates = detect(&events);
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].severity, UdpSeverity::NoReply);
+
+    // 19 пакетов за 5 секунд — статус "Нет ответа" (не Warning)
+    let mut events: Vec<(PacketEvent, Option<u32>)> = Vec::new();
+    for i in 0..19 {
+        let t = (i as u64 * 5_000_000) / 18;
+        events.push((pkt(Direction::Outbound, t), Some(TARGET_PID)));
+    }
+    let candidates = detect(&events);
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].severity, UdpSeverity::NoReply);
+}
+
+#[test]
+fn no_reply_status_for_low_threshold_activity() {
+    // 19 пакетов за 5 секунд — статус "Нет ответа"
+    let mut events: Vec<(PacketEvent, Option<u32>)> = Vec::new();
+    for i in 0..19 {
+        let t = (i as u64 * 5_000_000) / 18;
+        events.push((pkt(Direction::Outbound, t), Some(TARGET_PID)));
+    }
+    let candidates = detect(&events);
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].severity, UdpSeverity::NoReply);
+    assert_eq!(candidates[0].reason, UdpAnomalyReason::NoRepliesObserved);
+}
+
+#[test]
+fn scenario_b_no_reply_warning_exact_threshold() {
+    // 20 пакетов за 5 секунд — Warning
+    let mut events: Vec<(PacketEvent, Option<u32>)> = Vec::new();
+    for i in 0..20 {
+        let t = (i as u64 * 5_000_000) / 19; // 0..5_000_000
+        events.push((pkt(Direction::Outbound, t), Some(TARGET_PID)));
+    }
+
+    let candidates = detect(&events);
+    assert_eq!(candidates.len(), 1);
+    let c = &candidates[0];
+    assert_eq!(c.out_packets, 20);
+    assert_eq!(c.severity, UdpSeverity::Warning);
+    assert_eq!(c.reason, UdpAnomalyReason::NoRepliesObserved);
+}
+
+#[test]
+fn scenario_b_no_reply_50_packets_10s_is_strong() {
+    // 50 пакетов за 10 секунд — Strong
+    let mut events: Vec<(PacketEvent, Option<u32>)> = Vec::new();
+    for i in 0..50 {
+        let t = (i as u64 * 10_000_000) / 49; // 0..10_000_000
+        events.push((pkt(Direction::Outbound, t), Some(TARGET_PID)));
+    }
+
+    let candidates = detect(&events);
+    assert_eq!(candidates.len(), 1);
+    let c = &candidates[0];
+    assert_eq!(c.out_packets, 50);
+    assert_eq!(c.severity, UdpSeverity::Strong);
+    assert_eq!(c.reason, UdpAnomalyReason::NoRepliesObserved);
 }
 
 #[test]
@@ -97,6 +190,20 @@ fn short_burst_with_same_timestamp_has_no_candidate() {
         events.push((pkt(Direction::Outbound, 0), Some(TARGET_PID)));
     }
     assert!(detect(&events).is_empty());
+}
+
+#[test]
+fn scenario_b_short_burst_then_idle_not_strong() {
+    // 50 пакетов за 1 секунду и последующий простой — не Strong
+    let mut events: Vec<(PacketEvent, Option<u32>)> = Vec::new();
+    for i in 0..50 {
+        let t = i * 20_000; // 0..1_000_000
+        events.push((pkt(Direction::Outbound, t), Some(TARGET_PID)));
+    }
+    // Простой после короткой серии не должен засчитываться
+    let candidates = detect(&events);
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].severity, UdpSeverity::NoReply); // NoReply, не Strong (duration 1s < 5s)
 }
 
 #[test]
@@ -123,6 +230,21 @@ fn replies_resume_clears_candidate() {
     let mut unknown_inbound = base.clone();
     unknown_inbound.push((pkt(Direction::Inbound, 7_000_000), None));
     assert!(detect(&unknown_inbound).is_empty());
+}
+
+#[test]
+fn unknown_pid_inbound_excludes_false_no_reply() {
+    // 20 пакетов без ответа за 5 секунд — Warning, затем входящий пакет неизвестного PID
+    // исключает ложное утверждение об отсутствии ответов
+    let mut events: Vec<(PacketEvent, Option<u32>)> = Vec::new();
+    for i in 0..20 {
+        let t = (i as u64 * 5_000_000) / 19;
+        events.push((pkt(Direction::Outbound, t), Some(TARGET_PID)));
+    }
+    // Входящий пакет неизвестного PID сбрасывает хвост
+    events.push((pkt(Direction::Inbound, 6_000_000), None));
+    let candidates = detect(&events);
+    assert!(candidates.is_empty());
 }
 
 #[test]
@@ -240,7 +362,11 @@ fn target_pid_switch_resets_state_and_tcp_is_ignored() {
     // подтверждённый ответ и достаточный хвост дают кандидата
     // только для нового PID.
     let events = switch_events(PID_A, PID_B, Protocol::Udp);
-    assert!(detect_udp_candidates(&events[..20], &pids).is_empty());
+    // Первые 20 пакетов от PID_A без ответа за 5.7с: статус "Предупреждение" (20 пакетов >= 20, 5.7с >= 5с)
+    let candidates = detect_udp_candidates(&events[..20], &pids);
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].severity, UdpSeverity::Warning);
+    // После смены PID и ответа: кандидат только для нового PID
     let candidates = detect_udp_candidates(&events, &pids);
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].pid, PID_B);

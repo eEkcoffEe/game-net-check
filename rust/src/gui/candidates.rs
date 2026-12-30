@@ -25,6 +25,10 @@ impl App {
                 snapshot
                     .udp_candidates
                     .iter()
+                    .filter(|candidate| {
+                        // Только UDP Strong попадает в Podkop
+                        candidate.severity == crate::udp_diagnostics::UdpSeverity::Strong
+                    })
                     .map(|candidate| candidate.flow_key.remote_ip),
             )
             .collect();

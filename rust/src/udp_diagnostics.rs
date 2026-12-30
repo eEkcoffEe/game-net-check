@@ -15,14 +15,31 @@ pub const UDP_STRONG_MIN_TAIL_PACKETS: u64 = 50;
 /// Минимальная длительность хвоста в микросекундах для Strong
 pub const UDP_STRONG_MIN_TAIL_US: u64 = 10_000_000;
 
+/// Минимальное число исходящих пакетов для кандидата Warning без ответа
+pub const UDP_NO_REPLY_WARN_PACKETS: u64 = 20;
+/// Минимальная продолжительность отправки без ответа для Warning
+pub const UDP_NO_REPLY_WARN_US: u64 = 5_000_000;
+/// Минимальное число исходящих пакетов для кандидата Strong без ответа
+pub const UDP_NO_REPLY_STRONG_PACKETS: u64 = 50;
+/// Минимальная продолжительность отправки без ответа для Strong
+pub const UDP_NO_REPLY_STRONG_US: u64 = 10_000_000;
+
+/// Причина UDP-аномалии
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UdpAnomalyReason {
+    NoRepliesObserved,
+    RepliesStopped,
+}
+
 /// Степень серьёзности кандидата
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UdpSeverity {
+    NoReply,
     Warning,
     Strong,
 }
 
-/// Кандидат на прекращение UDP-ответов
+/// Кандидат на прекращение UDP-ответов или отсутствие ответов
 #[derive(Clone, Debug)]
 pub struct UdpCandidate {
     pub pid: u32,
@@ -31,6 +48,7 @@ pub struct UdpCandidate {
     pub tail_packets: u64,
     pub tail_us: u64,
     pub severity: UdpSeverity,
+    pub reason: UdpAnomalyReason,
 }
 
 /// Состояние одного UDP-потока (FlowKey) одного процесса (PID)
@@ -39,10 +57,16 @@ struct State {
     pid: u32,
     /// Был ли входящий пакет целевого PID
     replies_confirmed: bool,
+    /// Был ли входящий пакет неизвестного PID (исключает ложное "ответов не было")
+    unknown_inbound_seen: bool,
     /// Всего исходящих пакетов целевого PID
     total_outbound: u64,
     first_activity_us: u64,
     last_activity_us: u64,
+    /// Время первой активности (для сценария B)
+    first_outbound_us: u64,
+    /// Время последней активности (для сценария B)
+    last_outbound_us: u64,
     /// Время последней учтённой активности для очистки по TTL
     last_seen_us: u64,
     /// Хвост: исходящие пакеты после последнего ответа
@@ -109,9 +133,12 @@ impl UdpDiagnostics {
                         flow_key: packet.flow_key,
                         pid,
                         replies_confirmed: false,
+                        unknown_inbound_seen: false,
                         total_outbound: 0,
                         first_activity_us: packet.capture_time_us,
                         last_activity_us: packet.capture_time_us,
+                        first_outbound_us: packet.capture_time_us,
+                        last_outbound_us: packet.capture_time_us,
                         last_seen_us: packet.capture_time_us,
                         tail_count: 0,
                         tail_first_us: 0,
@@ -119,6 +146,7 @@ impl UdpDiagnostics {
                     });
                     state.total_outbound += 1;
                     state.last_activity_us = state.last_activity_us.max(packet.capture_time_us);
+                    state.last_outbound_us = packet.capture_time_us;
                     state.last_seen_us = state.last_seen_us.max(packet.capture_time_us);
                     if state.tail_count == 0 {
                         state.tail_first_us = packet.capture_time_us;
@@ -155,9 +183,12 @@ impl UdpDiagnostics {
                                 flow_key: packet.flow_key,
                                 pid,
                                 replies_confirmed: false,
+                                unknown_inbound_seen: false,
                                 total_outbound: 0,
                                 first_activity_us: packet.capture_time_us,
                                 last_activity_us: packet.capture_time_us,
+                                first_outbound_us: packet.capture_time_us,
+                                last_outbound_us: packet.capture_time_us,
                                 last_seen_us: packet.capture_time_us,
                                 tail_count: 0,
                                 tail_first_us: 0,
@@ -176,10 +207,16 @@ impl UdpDiagnostics {
                     self.states.remove(&packet.flow_key);
                 }
                 // Входящий пакет неизвестного PID сбрасывает хвост,
-                // но не подтверждает наличие ответов
+                // исключает ложную классификацию «ответов никогда не было»,
+                // но не подтверждает принадлежность процессу и не теряет
+                // историю ранее подтверждённых ответов
                 None => {
                     if let Some(state) = self.states.get_mut(&packet.flow_key) {
                         state.tail_count = 0;
+                        state.tail_first_us = 0;
+                        state.tail_last_us = 0;
+                        // Отмечаем, что ответ был, но не подтверждает владельца
+                        state.unknown_inbound_seen = true;
                         state.last_seen_us = state.last_seen_us.max(packet.capture_time_us);
                     }
                 }
@@ -194,7 +231,61 @@ impl UdpDiagnostics {
             .states
             .values()
             .filter_map(|state| {
-                if !state.replies_confirmed || state.total_outbound < UDP_MIN_TOTAL_OUTBOUND {
+                // Сценарий B: сервер ни разу не ответил
+                if !state.replies_confirmed {
+                    // Входящий пакет неизвестного PID исключает ложную
+                    // классификацию «ответов никогда не было»
+                    if state.unknown_inbound_seen {
+                        return None;
+                    }
+                    let duration_us = state
+                        .last_outbound_us
+                        .saturating_sub(state.first_outbound_us);
+                    // Strong: >= 50 пакетов за >= 10 секунд
+                    if state.total_outbound >= UDP_NO_REPLY_STRONG_PACKETS
+                        && duration_us >= UDP_NO_REPLY_STRONG_US
+                    {
+                        return Some(UdpCandidate {
+                            pid: state.pid,
+                            flow_key: state.flow_key,
+                            out_packets: state.total_outbound,
+                            tail_packets: state.total_outbound,
+                            tail_us: duration_us,
+                            severity: UdpSeverity::Strong,
+                            reason: UdpAnomalyReason::NoRepliesObserved,
+                        });
+                    }
+                    // Warning: >= 20 пакетов за >= 5 секунд
+                    if state.total_outbound >= UDP_NO_REPLY_WARN_PACKETS
+                        && duration_us >= UDP_NO_REPLY_WARN_US
+                    {
+                        return Some(UdpCandidate {
+                            pid: state.pid,
+                            flow_key: state.flow_key,
+                            out_packets: state.total_outbound,
+                            tail_packets: state.total_outbound,
+                            tail_us: duration_us,
+                            severity: UdpSeverity::Warning,
+                            reason: UdpAnomalyReason::NoRepliesObserved,
+                        });
+                    }
+                    // Нет ответа: есть исходящие пакеты, но пороги Warning не достигнуты
+                    if state.total_outbound > 0 {
+                        return Some(UdpCandidate {
+                            pid: state.pid,
+                            flow_key: state.flow_key,
+                            out_packets: state.total_outbound,
+                            tail_packets: state.total_outbound,
+                            tail_us: duration_us,
+                            severity: UdpSeverity::NoReply,
+                            reason: UdpAnomalyReason::NoRepliesObserved,
+                        });
+                    }
+                    return None;
+                }
+
+                // Сценарий A: сервер ранее отвечал, затем перестал
+                if state.total_outbound < UDP_MIN_TOTAL_OUTBOUND {
                     return None;
                 }
                 if state
@@ -225,15 +316,17 @@ impl UdpDiagnostics {
                     tail_packets: state.tail_count,
                     tail_us,
                     severity,
+                    reason: UdpAnomalyReason::RepliesStopped,
                 })
             })
             .collect();
 
-        // Strong перед Warning, затем по числу пакетов в хвосте по убыванию
+        // Strong перед Warning, затем NoReply, по числу пакетов в хвосте по убыванию
         candidates.sort_by(|a, b| {
             let rank = |candidate: &UdpCandidate| match candidate.severity {
                 UdpSeverity::Strong => 0u8,
                 UdpSeverity::Warning => 1u8,
+                UdpSeverity::NoReply => 2u8,
             };
             rank(a)
                 .cmp(&rank(b))
