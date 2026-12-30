@@ -3,7 +3,7 @@ use eframe::egui;
 
 use super::theme::{BG, BORDER, PANEL};
 
-pub(super) const MAIN_TITLE: &str = "GameNetCheck 3.0";
+pub(super) const MAIN_TITLE: &str = "GameNetCheck 3.1";
 
 use std::sync::{Arc, Mutex};
 

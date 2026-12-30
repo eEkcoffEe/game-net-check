@@ -41,7 +41,7 @@ pub(super) fn title_bar(
         ui,
         egui::pos2(x + 40.0, y + 26.0),
         egui::Align2::LEFT_CENTER,
-        "GameNetCheck 3.0",
+        "GameNetCheck 3.1",
         bold(16.0),
         TEXT,
     );
