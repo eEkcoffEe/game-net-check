@@ -4,130 +4,40 @@ use crate::git_repository::SyncStatus;
 use crate::settings::{check_git_connection, save_settings};
 
 use super::App;
-use super::theme::{BLUE, GOLD, GREEN, MUTED, PANEL, RED_TEXT};
+use super::dialogs::{card, scroll_body};
+use super::theme::{BLUE, GOLD, GREEN, MUTED, RED_TEXT};
 
 impl App {
-    pub(super) fn git_settings_window(&mut self, ctx: &egui::Context) {
-        if !self.show_git_settings {
-            return;
-        }
+    pub(super) fn git_settings_content(&mut self, ui: &mut egui::Ui) -> bool {
         let mut check_result: Option<Result<String, String>> = None;
         let mut save_result: Option<Result<(), String>> = None;
         let mut sync_triggered = false;
         let mut save_succeeded = false;
-        egui::Window::new("Настройки Git")
-            .open(&mut self.show_git_settings)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(480.0)
-            .min_width(480.0)
-            .max_width(480.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .frame(
-                egui::Frame::window(&ctx.style())
-                    .fill(PANEL)
-                    .inner_margin(egui::Margin::same(12)),
-            )
-            .show(ctx, |ui| {
-                // Фиксируем ширину содержимого, а не только начальный размер окна.
-                ui.set_width(480.0);
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
-                ui.spacing_mut().interact_size.y = 30.0;
-                ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
-
-                git_settings_field(ui, "URL репозитория", &mut self.git_settings.repo_url);
-                ui.add_space(3.0);
-                git_settings_field(ui, "Ветка", &mut self.git_settings.branch);
-                ui.add_space(3.0);
+        let mut fields_changed = false;
+        scroll_body(ui, "git_settings_scroll", |ui| {
+            ui.heading("Репозиторий");
+            card(ui, |ui| {
+                fields_changed |=
+                    git_settings_field(ui, "URL репозитория", &mut self.git_settings.repo_url);
+                ui.add_space(4.0);
+                fields_changed |= git_settings_field(ui, "Ветка", &mut self.git_settings.branch);
+                ui.add_space(4.0);
                 ui.columns(2, |columns| {
-                    git_settings_field(
+                    fields_changed |= git_settings_field(
                         &mut columns[0],
                         "Файл подсетей",
                         &mut self.git_settings.subnets_file,
                     );
-                    git_settings_field(
+                    fields_changed |= git_settings_field(
                         &mut columns[1],
                         "Файл доменов",
                         &mut self.git_settings.domains_file,
                     );
                 });
-                ui.add_space(7.0);
-                ui.horizontal(|ui| {
-                    let check_button = ui.add_enabled(
-                        !self.git_checking,
-                        egui::Button::new("🔍 Проверить").min_size(egui::vec2(118.0, 30.0)),
-                    );
-                    if check_button.clicked() {
-                        self.git_check_message = Some(("Проверка...".to_string(), false));
-                        let settings = self.git_settings.clone();
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        std::thread::spawn(move || {
-                            let result = check_git_connection(&settings);
-                            let _ = tx.send(result);
-                        });
-                        match rx.recv_timeout(std::time::Duration::from_secs(15)) {
-                            Ok(result) => {
-                                check_result = Some(result);
-                            }
-                            Err(_) => {
-                                check_result =
-                                    Some(Err("Таймаут подключения (15 секунд)".to_string()));
-                            }
-                        }
-                    }
-                    let sync_button = ui.add_enabled(
-                        !self.git_syncing,
-                        egui::Button::new("🔄 Обновить").min_size(egui::vec2(112.0, 30.0)),
-                    );
-                    if sync_button.clicked() {
-                        self.git_check_message = None;
-                        sync_triggered = true;
-                    }
-                    // Занимаем остаток строки: синяя кнопка всегда справа.
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(ui.available_width(), 30.0),
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            let save_button = ui.add(
-                                egui::Button::new(
-                                    egui::RichText::new("💾 Сохранить").color(egui::Color32::WHITE),
-                                )
-                                .min_size(egui::vec2(124.0, 30.0))
-                                .fill(BLUE),
-                            );
-                            if save_button.clicked() {
-                                save_result = Some(save_settings(&self.git_settings));
-                            }
-                        },
-                    );
-                });
-                if let Some(result) = check_result {
-                    self.git_check_message = Some(match result {
-                        Ok(_) => ("Соединение установлено".to_string(), true),
-                        Err(message) => (message, false),
-                    });
-                }
-                if sync_triggered {
-                    self.git_syncing = true;
-                }
-                if let Some(result) = save_result {
-                    match result {
-                        Ok(()) => {
-                            self.git_check_message =
-                                Some(("Настройки сохранены".to_string(), true));
-                            save_succeeded = true;
-                        }
-                        Err(message) => {
-                            self.git_check_message = Some((message, false));
-                        }
-                    }
-                }
-                if let Some((msg, success)) = &self.git_check_message {
-                    ui.colored_label(if *success { GREEN } else { RED_TEXT }, msg);
-                }
-                ui.add_space(3.0);
-                ui.separator();
-                ui.add_space(3.0);
+            });
+            ui.add_space(6.0);
+            ui.heading("Синхронизация");
+            card(ui, |ui| {
                 match &self.git_sync_state.status {
                     SyncStatus::NotSynced => {
                         ui.colored_label(MUTED, "Репозиторий не синхронизирован");
@@ -141,11 +51,11 @@ impl App {
                                 .color(GREEN)
                                 .strong(),
                         );
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Подсети:").color(MUTED));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.weak("Подсети:");
                             ui.strong(self.git_sync_state.subnets.len().to_string());
                             ui.add_space(12.0);
-                            ui.label(egui::RichText::new("Домены:").color(MUTED));
+                            ui.weak("Домены:");
                             ui.strong(self.git_sync_state.domains.len().to_string());
                         });
                         if let Some(timestamp) = self.git_sync_state.last_sync {
@@ -161,30 +71,97 @@ impl App {
                         ui.colored_label(RED_TEXT, format!("Ошибка: {msg}"));
                     }
                 }
+                if let Some((msg, success)) = &self.git_check_message {
+                    ui.colored_label(if *success { GREEN } else { RED_TEXT }, msg);
+                }
             });
-
-        // Вызываем start_git_sync после закрытия замыкания, чтобы избежать конфликта заимствований
+        });
+        ui.horizontal(|ui| {
+            let check_button = ui.add_enabled(
+                !self.git_checking,
+                egui::Button::new("Проверить").min_size(egui::vec2(100.0, 30.0)),
+            );
+            if check_button.clicked() {
+                self.git_check_message = Some(("Проверка...".to_string(), false));
+                let settings = self.git_settings.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let result = check_git_connection(&settings);
+                    let _ = tx.send(result);
+                });
+                match rx.recv_timeout(std::time::Duration::from_secs(15)) {
+                    Ok(result) => {
+                        check_result = Some(result);
+                    }
+                    Err(_) => {
+                        check_result = Some(Err("Таймаут подключения (15 секунд)".to_string()));
+                    }
+                }
+            }
+            let sync_button = ui.add_enabled(
+                !self.git_syncing,
+                egui::Button::new("Обновить").min_size(egui::vec2(100.0, 30.0)),
+            );
+            if sync_button.clicked() {
+                self.git_check_message = None;
+                sync_triggered = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let save_button = ui.add(
+                    egui::Button::new(egui::RichText::new("Сохранить").color(egui::Color32::WHITE))
+                        .min_size(egui::vec2(112.0, 30.0))
+                        .fill(BLUE),
+                );
+                if save_button.clicked() {
+                    save_result = Some(save_settings(&self.git_settings));
+                }
+            });
+        });
+        let changed =
+            fields_changed || check_result.is_some() || save_result.is_some() || sync_triggered;
+        // Apply the original settings actions after rendering.
+        if let Some(result) = check_result {
+            self.git_check_message = Some(match result {
+                Ok(_) => ("Соединение установлено".to_string(), true),
+                Err(message) => (message, false),
+            });
+        }
+        if sync_triggered {
+            self.git_syncing = true;
+        }
+        if let Some(result) = save_result {
+            match result {
+                Ok(()) => {
+                    self.git_check_message = Some(("Настройки сохранены".to_string(), true));
+                    save_succeeded = true;
+                }
+                Err(message) => {
+                    self.git_check_message = Some((message, false));
+                }
+            }
+        }
+        // Preserve the existing synchronization behavior; fixes are a separate task.
         if sync_triggered {
             self.start_git_sync();
         }
-
-        // Если настройки были сохранены успешно, сбрасываем старый результат и запускаем новую синхронизацию
         if save_succeeded {
             self.reset_git_sync_on_settings_change();
             self.start_git_sync();
         }
+        changed
     }
 }
 
 /// Подпись над полем и ширина, равная ширине доступной колонки.
-fn git_settings_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
+fn git_settings_field(ui: &mut egui::Ui, label: &str, value: &mut String) -> bool {
     ui.label(egui::RichText::new(label).color(MUTED));
     ui.add_sized(
         egui::vec2(ui.available_width(), 30.0),
         egui::TextEdit::singleline(value)
             .desired_width(f32::INFINITY)
             .margin(egui::Margin::symmetric(8, 5)),
-    );
+    )
+    .changed()
 }
 
 /// Форматирует Unix timestamp в локальном часовом поясе Windows.

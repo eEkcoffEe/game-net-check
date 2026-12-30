@@ -12,6 +12,7 @@ pub(super) fn title_bar(
     window: egui::Rect,
     icon_texture: Option<&egui::TextureHandle>,
     show_git_settings: &mut bool,
+    git_enabled: bool,
 ) {
     let y = window.top();
     let x = window.left();
@@ -48,9 +49,17 @@ pub(super) fn title_bar(
     // Кнопка Git в заголовке окна
     let git_rect = box_rect(r - 120.0, y + 13.0, 50.0, 25.0);
     let git_resp = ui
-        .interact(git_rect, ui.id().with("git_settings"), egui::Sense::click())
+        .interact(
+            git_rect,
+            ui.id().with("git_settings"),
+            if git_enabled {
+                egui::Sense::click()
+            } else {
+                egui::Sense::hover()
+            },
+        )
         .on_hover_text("Настройки Git");
-    if git_resp.hovered() {
+    if git_enabled && git_resp.hovered() {
         draw_panel(ui, git_rect, PANEL, 4, false);
     }
     paint_text(
@@ -59,9 +68,9 @@ pub(super) fn title_bar(
         egui::Align2::CENTER_CENTER,
         "⚙ Git",
         bold(12.0),
-        TEXT,
+        if git_enabled { TEXT } else { MUTED },
     );
-    if git_resp.clicked() {
+    if git_enabled && git_resp.clicked() {
         *show_git_settings = !*show_git_settings;
     }
 

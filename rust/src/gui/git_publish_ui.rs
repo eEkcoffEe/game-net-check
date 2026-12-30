@@ -1,7 +1,8 @@
 use eframe::egui;
 
 use super::App;
-use super::theme::{MUTED, PANEL};
+use super::dialogs::{card, scroll_body};
+use super::theme::{BLUE, GOLD, GREEN, MUTED, RED_TEXT};
 use crate::ip_network_lookup::{IpNetworkInfo, is_public_ip};
 use std::collections::HashMap;
 
@@ -255,7 +256,7 @@ impl App {
         }
     }
 
-    fn cancel_publish(&mut self) {
+    pub(super) fn cancel_publish(&mut self) {
         self.publish_preview = None;
         self.publish_result_rx = None;
         self.publish_in_progress = false;
@@ -296,187 +297,232 @@ impl App {
         }
     }
 
-    pub(super) fn publish_preview_window(&mut self, ctx: &egui::Context) {
-        if self.publish_preview.is_none() {
-            return;
-        }
+    pub(super) fn publish_preview_content(&mut self, ui: &mut egui::Ui) -> bool {
+        let Some(preview) = &self.publish_preview else {
+            return false;
+        };
+        let mut confirm = false;
+        let mut cancel = false;
+        let mut selection_changed = false;
+        let old_choices: Vec<_> = self.network_groups.iter().map(|g| g.choice).collect();
 
-        let mut confirm_clicked = false;
-        let mut cancel_clicked = false;
-        let mut window_open = true;
-
-        egui::Window::new("Предпросмотр публикации в Git")
-            .open(&mut window_open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(580.0)
-            .default_height(600.0)
-            .max_width(580.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .frame(
-                egui::Frame::window(&ctx.style())
-                    .fill(PANEL)
-                    .inner_margin(egui::Margin::same(12)),
-            )
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("publish_preview_scroll")
-                    .show(ui, |ui| {
-                if let Some(preview) = &self.publish_preview {
-                    ui.label(egui::RichText::new("Репозиторий и ветка:").color(MUTED));
-                    ui.label(format!("{} / {}", preview.repo_url, preview.branch));
-                    ui.add_space(8.0);
-
-                    ui.label(egui::RichText::new("Процесс:").color(MUTED));
+        scroll_body(ui, "publish_preview_scroll", |ui| {
+            card(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Репозиторий и ветка")
+                        .color(MUTED)
+                        .size(12.0),
+                );
+                ui.add(egui::Label::new(&preview.repo_url).wrap());
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak("Ветка:");
+                    ui.strong(&preview.branch);
+                    ui.separator();
+                    ui.weak("Файл:");
+                    ui.monospace(&preview.subnets_file);
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak("Процесс:");
                     ui.label(&preview.process_name);
-                    ui.add_space(8.0);
+                });
+            });
+            ui.add_space(8.0);
 
-                    ui.label(egui::RichText::new("Целевой файл:").color(MUTED));
-                    ui.label(&preview.subnets_file);
-                    ui.add_space(12.0);
-
-                    // Display network groups with selection options
-                    if !self.network_groups.is_empty() {
-                        ui.heading("Группы кандидатов по подсетям:");
-                        ui.add_space(8.0);
-
-                        let mut update_preview_needed = false;
-
-                        egui::ScrollArea::vertical()
-                            .id_salt("network_groups_scroll")
-                            .max_height(300.0)
-                            .show(ui, |ui| {
-                                for group in self.network_groups.iter_mut() {
-                                    ui.group(|ui| {
-                                        ui.label(egui::RichText::new(&group.prefix).strong());
-                                        if let Some(ref asn) = group.asn {
-                                            ui.label(egui::RichText::new(format!("  {asn}")).color(MUTED));
-                                        }
-                                        if let Some(ref org) = group.org_name {
-                                            ui.label(egui::RichText::new(format!("  {org}")).color(MUTED));
-                                        }
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "{} адресов в подсети, {} обнаружено",
-                                                subnet_size(group.prefix.as_str()),
-                                                group.ips.len()
-                                            ))
-                                            .color(MUTED),
-                                        );
-
-                                        ui.add_space(4.0);
-                                        ui.label("Обнаруженные IP:");
-                                        for ip in &group.ips {
-                                            ui.label(egui::RichText::new(format!("  {ip}")).color(MUTED));
-                                        }
-
-                                        ui.add_space(4.0);
-                                        ui.label("Опубликовать как:");
-
-                                        if ui.radio_value(&mut group.choice, super::git_publish_ui::PublishChoice::Individual32, "Отдельные IP (/32)").clicked() {
-                                            update_preview_needed = true;
-                                        }
-                                        if ui.radio_value(&mut group.choice, super::git_publish_ui::PublishChoice::WholeSubnet, "Вся подсеть").clicked() {
-                                            update_preview_needed = true;
-                                        }
-                                    });
-                                    ui.add_space(8.0);
+            if !self.network_groups.is_empty() {
+                ui.heading("Подсети кандидатов");
+                // Each group has its own persistent widget IDs and selection.
+                for (index, group) in self.network_groups.iter_mut().enumerate() {
+                    ui.push_id(index, |ui| {
+                        card(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    egui::RichText::new(&group.prefix)
+                                        .monospace()
+                                        .strong()
+                                        .size(18.0),
+                                );
+                                if let Some(asn) = &group.asn {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "AS{}",
+                                            asn.trim_start_matches("AS")
+                                        ))
+                                        .color(MUTED),
+                                    );
                                 }
                             });
-
-                        if update_preview_needed {
-                            // Rebuild preview based on current selections
-                            let mut selected_ips = Vec::new();
-                            for group in &self.network_groups {
-                                match group.choice {
-                                    super::git_publish_ui::PublishChoice::Individual32 => {
-                                        for ip in &group.ips {
-                                            selected_ips.push(format!("{}/32", ip));
-                                        }
-                                    }
-                                    super::git_publish_ui::PublishChoice::WholeSubnet => {
-                                        selected_ips.push(group.prefix.clone());
-                                    }
+                            if let Some(org) = &group.org_name {
+                                ui.add(egui::Label::new(org).wrap());
+                            }
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} адресов в подсети · {} обнаружено",
+                                    subnet_size(&group.prefix),
+                                    group.ips.len()
+                                ))
+                                .color(MUTED)
+                                .size(12.0),
+                            );
+                            ui.add_space(6.0);
+                            ui.weak("Обнаруженные IP");
+                            ui.horizontal_wrapped(|ui| {
+                                for ip in &group.ips {
+                                    ui.monospace(ip);
                                 }
-                            }
-
-                            let process_name = self
-                                .monitored_process_name
-                                .as_ref()
-                                .cloned()
-                                .unwrap_or_else(|| "unknown".to_string());
-
-                            let settings = self.git_settings.clone();
-
-                            if let Ok(new_preview) = crate::git_publish::preview_publish(
-                                &settings.repo_url,
-                                &settings.branch,
-                                &settings.subnets_file,
-                                &process_name,
-                                &selected_ips,
-                            ) {
-                                self.pending_preview_update = Some(new_preview);
-                            }
-                        }
-                    }
-
-                    ui.add_space(8.0);
-                    ui.label(egui::RichText::new("Добавляемые CIDR:").color(MUTED));
-                    for subnet in &preview.added_subnets {
-                        ui.label(format!("  + {subnet}"));
-                    }
-                    ui.add_space(8.0);
-
-                    if !preview.skipped_subnets.is_empty() {
-                        ui.label(egui::RichText::new("Пропущенные дубликаты:").color(MUTED));
-                        for subnet in &preview.skipped_subnets {
-                            ui.label(format!("  - {subnet}"));
-                        }
-                        ui.add_space(8.0);
-                    }
-
-                    ui.label(egui::RichText::new("Изменения файла:").color(MUTED));
-                    egui::ScrollArea::vertical()
-                        .id_salt("publish_diff_scroll")
-                        .max_height(200.0)
-                        .show(ui, |ui| {
-                            ui.monospace(&preview.file_diff);
+                            });
+                            ui.separator();
+                            ui.label(egui::RichText::new("Опубликовать как").strong());
+                            selection_changed |= ui
+                                .radio_value(
+                                    &mut group.choice,
+                                    PublishChoice::Individual32,
+                                    "Отдельные IP (/32)",
+                                )
+                                .changed();
+                            selection_changed |= ui
+                                .radio_value(
+                                    &mut group.choice,
+                                    PublishChoice::WholeSubnet,
+                                    format!("Вся подсеть ({})", group.prefix),
+                                )
+                                .changed();
                         });
-                    ui.add_space(12.0);
+                    });
+                    ui.add_space(6.0);
+                }
+            }
 
-                    if preview.added_subnets.is_empty() && !preview.skipped_subnets.is_empty() {
-                        ui.colored_label(egui::Color32::YELLOW, "Уже в Git");
-                        ui.add_space(12.0);
+            ui.heading("Изменения публикации");
+            card(ui, |ui| {
+                if selection_changed {
+                    ui.weak("Обновление предпросмотра…");
+                    return;
+                }
+                ui.label(egui::RichText::new("Добавляемые CIDR").strong());
+                if preview.added_subnets.is_empty() {
+                    ui.colored_label(
+                        GOLD,
+                        if preview.skipped_subnets.is_empty() {
+                            "Нет изменений"
+                        } else {
+                            "Уже в Git"
+                        },
+                    );
+                } else {
+                    for subnet in &preview.added_subnets {
+                        ui.label(
+                            egui::RichText::new(format!("+ {subnet}"))
+                                .monospace()
+                                .color(GREEN),
+                        );
                     }
                 }
-                    });
-
-                // Кнопки вне прокручиваемой области
-                if let Some(preview) = &self.publish_preview {
-                    ui.horizontal(|ui| {
-                        let can_commit = !preview.added_subnets.is_empty();
-                        let response = ui.add_enabled(can_commit, egui::Button::new("Commit и push"));
-                        if response.clicked() && can_commit {
-                            confirm_clicked = true;
-                        }
-                        if ui.button("Отмена").clicked() {
-                            cancel_clicked = true;
-                        }
-                    });
+                if !preview.skipped_subnets.is_empty() {
+                    ui.add_space(6.0);
+                    ui.weak("Пропущенные дубликаты");
+                    for subnet in &preview.skipped_subnets {
+                        ui.label(
+                            egui::RichText::new(format!("− {subnet}"))
+                                .monospace()
+                                .color(MUTED),
+                        );
+                    }
                 }
+                ui.separator();
+                ui.weak("Изменения файла");
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&preview.file_diff).monospace()).wrap(),
+                );
             });
+            if let Some(message) = &self.copy_message {
+                if message.starts_with("Ошибка предпросмотра:") {
+                    ui.colored_label(RED_TEXT, message);
+                }
+            }
+        });
 
-        if confirm_clicked {
+        // Sticky footer: no buttons inside the scrollable content.
+        ui.horizontal(|ui| {
+            if selection_changed {
+                ui.weak("Обновление…");
+            } else {
+                ui.label(
+                    egui::RichText::new(format!("К добавлению: {}", preview.added_subnets.len()))
+                        .color(MUTED),
+                );
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                confirm |= ui
+                    .add_enabled(
+                        !selection_changed && !preview.added_subnets.is_empty(),
+                        egui::Button::new(
+                            egui::RichText::new("Commit и push").color(egui::Color32::WHITE),
+                        )
+                        .fill(BLUE)
+                        .min_size(egui::vec2(134.0, 32.0)),
+                    )
+                    .clicked();
+                cancel |= ui.button("Отмена").clicked();
+            });
+        });
+
+        if cancel {
+            self.cancel_publish();
+            return true;
+        }
+        if selection_changed {
+            // Preserve the existing publication pipeline. Recompute the same preview
+            // after the UI borrow ends, then render the updated result in the next frame.
+            let mut selected_ips = Vec::new();
+            for group in &self.network_groups {
+                match group.choice {
+                    PublishChoice::Individual32 => {
+                        for ip in &group.ips {
+                            selected_ips.push(format!("{ip}/32"));
+                        }
+                    }
+                    PublishChoice::WholeSubnet => selected_ips.push(group.prefix.clone()),
+                }
+            }
+            let process_name = self
+                .monitored_process_name
+                .as_ref()
+                .cloned()
+                .unwrap_or_else(|| "unknown".to_string());
+            let settings = self.git_settings.clone();
+            match crate::git_publish::preview_publish(
+                &settings.repo_url,
+                &settings.branch,
+                &settings.subnets_file,
+                &process_name,
+                &selected_ips,
+            ) {
+                Ok(new_preview) => {
+                    self.pending_preview_update = Some(new_preview);
+                    if self
+                        .copy_message
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("Ошибка предпросмотра:"))
+                    {
+                        self.copy_message = None;
+                    }
+                }
+                Err(error) => {
+                    // The displayed selection must never disagree with the commit preview.
+                    for (group, old) in self.network_groups.iter_mut().zip(old_choices) {
+                        group.choice = old;
+                    }
+                    self.copy_message = Some(format!("Ошибка предпросмотра: {error}"));
+                }
+            }
+            if let Some(new_preview) = self.pending_preview_update.take() {
+                self.publish_preview = Some(new_preview);
+            }
+            ui.ctx().request_repaint();
+        } else if confirm {
             self.confirm_publish();
         }
-        if cancel_clicked || !window_open {
-            self.cancel_publish();
-        }
-
-        // Apply deferred preview update after borrow ends
-        if self.pending_preview_update.is_some() {
-            self.publish_preview = self.pending_preview_update.take();
-        }
+        selection_changed || confirm
     }
 }
 

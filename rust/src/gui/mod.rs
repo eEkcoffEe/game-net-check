@@ -19,6 +19,7 @@ use crate::udp_diagnostics::{UdpCandidate, UdpSeverity};
 mod candidates;
 mod controls;
 mod details;
+mod dialogs;
 mod git_publish_ui;
 mod git_settings;
 mod monitor;
@@ -86,7 +87,7 @@ pub fn run() -> Result<(), String> {
             .with_min_inner_size([710.0, 662.0])
             .with_decorations(false)
             .with_transparent(true)
-            .with_title("GameNetCheck 3.0")
+            .with_title(dialogs::MAIN_TITLE)
             .with_icon(egui::IconData {
                 rgba: icon_img.as_raw().clone(),
                 width: icon_img.width(),
@@ -95,7 +96,7 @@ pub fn run() -> Result<(), String> {
         ..Default::default()
     };
     eframe::run_native(
-        "GameNetCheck 3.0",
+        dialogs::MAIN_TITLE,
         options,
         Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
@@ -107,7 +108,9 @@ pub fn run() -> Result<(), String> {
                 icon_pixels.clone(),
                 egui::TextureOptions::default(),
             ));
-            Ok(Box::new(app))
+            Ok(Box::new(NativeApp {
+                state: Arc::new(Mutex::new(app)),
+            }))
         }),
     )
     .map_err(|error| error.to_string())
@@ -326,18 +329,41 @@ impl App {
     }
 }
 
-impl eframe::App for App {
+// Deferred viewports render independently. The root and each viewport access
+// the same application state only while drawing or handling an explicit action.
+struct NativeApp {
+    state: Arc<Mutex<App>>,
+}
+
+impl eframe::App for NativeApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0, 0.0, 0.0, 0.0]
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        {
+            let mut app = self.state.lock().expect("GUI state poisoned");
+            app.update_main(ctx);
+        }
+        // Drop the lock before registering any viewport: embedded backends may
+        // call the callback immediately, and deferred backends call it later.
+        dialogs::show_auxiliary_windows(ctx, &self.state);
+    }
+}
+
+impl App {
+    fn update_main(&mut self, ctx: &egui::Context) {
         self.poll_worker(ctx);
         self.poll_git_sync();
         self.poll_network_lookup();
         self.poll_publish_result();
         let snapshot = self.current_snapshot();
         let view = snapshot.as_deref();
+        let publication_dialog_active =
+            self.publish_preview.is_some() || self.network_lookup_in_progress;
+        if self.git_syncing || self.network_lookup_in_progress || self.publish_in_progress {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        }
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -354,7 +380,13 @@ impl eframe::App for App {
                     window,
                     self.icon_texture.as_ref(),
                     &mut self.show_git_settings,
+                    !publication_dialog_active,
                 );
+                // The publish dialog is modal for application actions, but the root
+                // title bar remains usable (move, minimize, maximize, close).
+                if publication_dialog_active {
+                    ui.disable();
+                }
                 self.controls(ui, ctx, window, view);
                 stats_cards(ui, window, view);
                 dns_status_bar(ui, window, view, self.running && !self.stopping);
@@ -374,10 +406,10 @@ impl eframe::App for App {
                 self.status_bar(ui, window, view);
                 resize_handles(ui, ctx, window);
             });
-        self.detail_windows(ctx, view);
-        self.export_dialog(ctx);
-        self.git_settings_window(ctx);
-        self.publish_preview_window(ctx);
+        let dialog_active = self.publish_preview.is_some() || self.network_lookup_in_progress;
+        if !dialog_active {
+            self.export_dialog(ctx);
+        }
     }
 }
 
