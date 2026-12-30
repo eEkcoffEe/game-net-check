@@ -10,6 +10,7 @@ mod git_command;
 mod git_publish;
 mod git_repository;
 mod gui;
+mod ip_network_lookup;
 mod ownership;
 mod tcp_diagnostics;
 mod udp_diagnostics;

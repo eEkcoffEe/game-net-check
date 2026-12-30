@@ -8,6 +8,8 @@ use eframe::egui;
 use crate::dns_mapping::LookupResult;
 use crate::flow_stats::FlowStats;
 use crate::git_repository::GitSyncState;
+use crate::gui::git_publish_ui::NetworkGroup;
+use crate::ip_network_lookup::IpNetworkInfo;
 use crate::live_monitor::LiveMonitorSnapshot;
 use crate::network::FlowKey;
 use crate::settings::{GitSettings, load_settings};
@@ -252,6 +254,13 @@ struct App {
         Option<std::sync::mpsc::Receiver<Result<crate::git_publish::PublishResult, anyhow::Error>>>,
     publish_in_progress: bool,
     monitored_process_name: Option<String>,
+    // Состояние lookup подсетей для публикации
+    network_lookup_rx: Option<std::sync::mpsc::Receiver<Result<Vec<IpNetworkInfo>, anyhow::Error>>>,
+    network_lookup_in_progress: bool,
+    // Группы кандидатов для выбора публикации
+    network_groups: Vec<NetworkGroup>,
+    // Отложенное обновление preview после изменения выбора
+    pending_preview_update: Option<crate::git_publish::PublishPreview>,
 }
 
 impl App {
@@ -290,6 +299,10 @@ impl App {
             publish_result_rx: None,
             publish_in_progress: false,
             monitored_process_name: None,
+            network_lookup_rx: None,
+            network_lookup_in_progress: false,
+            network_groups: Vec::new(),
+            pending_preview_update: None,
         };
         app.refresh_lists();
         // Загружаем настройки при запуске
@@ -321,6 +334,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_worker(ctx);
         self.poll_git_sync();
+        self.poll_network_lookup();
         self.poll_publish_result();
         let snapshot = self.current_snapshot();
         let view = snapshot.as_deref();
